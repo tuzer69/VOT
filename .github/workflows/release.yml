@@ -1,0 +1,59 @@
+# Выпуск: тег vX.Y.Z собирает программу, прогоняет проверки и прикладывает архив к релизу на GitHub.
+# Установленные копии VOT находят этот релиз проверкой обновлений.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-ffmpeg
+            zip
+
+      - name: Версия в CMakeLists.txt совпадает с тегом
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          version="$(sed -n 's/^project(VOT VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)"
+          echo "тег: $tag, версия проекта: $version"
+          test "$tag" = "$version"
+
+      - name: Настройка
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVOT_REPOSITORY=${{ github.repository }}
+
+      - name: Сборка
+        run: cmake --build build
+
+      - name: Проверки
+        run: ./build/vot-tests.exe --bin "$(cygpath -w /ucrt64/bin)"
+
+      - name: Архив
+        run: |
+          mkdir -p package/VOT/bin
+          cp build/VOT.exe build/vot-cli.exe build/vot-engine.dll package/VOT/
+          cp -r licenses LICENSE README.md README-EN.md package/VOT/
+          printf 'Положите сюда ffmpeg.exe, ffprobe.exe и cloudflared.exe.\r\nPut ffmpeg.exe, ffprobe.exe and cloudflared.exe here.\r\nСм. README.md / see README-EN.md\r\n' > package/VOT/bin/README.txt
+          cd package && zip -r "../VOT-${GITHUB_REF_NAME}-windows-x64.zip" VOT
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: VOT-${{ github.ref_name }}-windows-x64.zip
+          generate_release_notes: true

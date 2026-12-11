@@ -1,0 +1,109 @@
+{
+  "scenario": "standard",
+  "sdk": "3.2.5",
+  "recordedAt": "2026-12-10T09:10:33.798Z",
+  "inputs": {
+    "url": "https://its-specialty-transcript-host.trycloudflare.com/985cd8d8ec4d49204434c4eb9bc2c6caaf436c063b69546caa191d6d7502bb74.mp4",
+    "duration": 80.085,
+    "requestLang": "en",
+    "responseLang": "ru",
+    "useLivelyVoice": false,
+    "translationHelp": [
+      {
+        "target": "video_file_url",
+        "targetUrl": "https://its-specialty-transcript-host.trycloudflare.com/985cd8d8ec4d49204434c4eb9bc2c6caaf436c063b69546caa191d6d7502bb74.mp4"
+      }
+    ],
+    "videoData": {
+      "host": "custom",
+      "videoId": "https://its-specialty-transcript-host.trycloudflare.com/985cd8d8ec4d49204434c4eb9bc2c6caaf436c063b69546caa191d6d7502bb74.mp4"
+    }
+  },
+  "steps": [
+    {
+      "path": "/session/create",
+      "host": "api.browser.yandex.ru",
+      "method": "POST",
+      "requestHeaders": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 YaBrowser/26.11.0.0 Safari/537.36",
+        "Accept": "application/x-protobuf",
+        "Accept-Language": "en",
+        "Content-Type": "application/x-protobuf",
+        "Pragma": "no-cache",
+        "Cache-Control": "no-cache",
+        "Vtrans-Signature": "fa76e7cb7a966b17e2e487871655d3dae6f1ec5d0ce553f0981ffbc220551281"
+      },
+      "requestBody": "CiBCOTBCNDIyMDdFQjY0RjM4NzI4MTUyNjMxMDJDQzMyMhIRdmlkZW8tdHJhbnNsYXRpb24=",
+      "sentAt": "2026-12-10T09:10:35.076Z",
+      "status": 200,
+      "responseBody": "ClAxYTFiNTI0N2Y0MDY2ZTE2YjM5MjUyYjIxNzdhMTkxNDQwMDA1ZTllYTlhOGM3YWM4MmFiNzZlZTc4YjczOGYyOjE3OTY4OTM4MzQ6MzYwMBCQHA==",
+      "decoded": {
+        "secretKey": "1a1b5247f4066e16b39252b2177a191440005e9ea9a8c7ac82ab76ee78b738f2:1796893834:3600",
+        "expires": 3600
+      }
+    },
+    {
+      "path": "/video-translation/translate",
+      "host": "api.browser.yandex.ru",
+      "method": "POST",
+      "requestHeaders": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 YaBrowser/26.11.0.0 Safari/537.36",
+        "Accept": "application/x-protobuf",
+        "Accept-Language": "en",
+        "Content-Type": "application/x-protobuf",
+        "Pragma": "no-cache",
+        "Cache-Control": "no-cache",
+        "Vtrans-Signature": "204397f405b32136199d6d273407e0d4eda688b142c87d6cb89b92aa8ea58961",
+        "Sec-Vtrans-Sk": "1a1b5247f4066e16b39252b2177a191440005e9ea9a8c7ac82ab76ee78b738f2:1796893834:3600",
+        "Sec-Vtrans-Token": "cc4a459278823d284154c1fb4dce68b8d8bed2e3ecac99a358b8ef4b0875b8a8:B90B42207EB64F3872815263102CC322:/video-translation/translate:26.11.1.1124"
+      },
+      "requestBody": "GnxodHRwczovL2l0cy1zcGVjaWFsdHktdHJhbnNjcmlwdC1ob3N0LnRyeWNsb3VkZmxhcmUuY29tLzk4NWNkOGQ4ZWM0ZDQ5MjA0NDM0YzRlYjliYzJjNmNhYWY0MzZjMDYzYjY5NTQ2Y2FhMTkxZDZkNzUwMmJiNzQubXA0KAExPQrXo3AFVEA4AUICZW5ajgEKDnZpZGVvX2ZpbGVfdXJsEnxodHRwczovL2l0cy1zcGVjaWFsdHktdHJhbnNjcmlwdC1ob3N0LnRyeWNsb3VkZmxhcmUuY29tLzk4NWNkOGQ4ZWM0ZDQ5MjA0NDM0YzRlYjliYzJjNmNhYWY0MzZjMDYzYjY5NTQ2Y2FhMTkxZDZkNzUwMmJiNzQubXA0cgJydXgBgAEC",
+      "sentAt": "2026-12-10T09:10:35.355Z",
+      "status": 200,
+      "responseBody": "IAIoITAAOgk1MDY3NjM5ODhQAA==",
+      "decoded": {
+        "status": 2,
+        "remainingTime": 33,
+        "unknown0": 0,
+        "translationId": "506763988",
+        "isLivelyVoice": false,
+        "statusName": "WAITING"
+      }
+    },
+    {
+      "path": "/video-translation/translate",
+      "host": "api.browser.yandex.ru",
+      "method": "POST",
+      "requestHeaders": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 YaBrowser/26.11.0.0 Safari/537.36",
+        "Accept": "application/x-protobuf",
+        "Accept-Language": "en",
+        "Content-Type": "application/x-protobuf",
+        "Pragma": "no-cache",
+        "Cache-Control": "no-cache",
+        "Vtrans-Signature": "204397f405b32136199d6d273407e0d4eda688b142c87d6cb89b92aa8ea58961",
+        "Sec-Vtrans-Sk": "1a1b5247f4066e16b39252b2177a191440005e9ea9a8c7ac82ab76ee78b738f2:1796893834:3600",
+        "Sec-Vtrans-Token": "cc4a459278823d284154c1fb4dce68b8d8bed2e3ecac99a358b8ef4b0875b8a8:B90B42207EB64F3872815263102CC322:/video-translation/translate:26.11.1.1124"
+      },
+      "requestBody": "GnxodHRwczovL2l0cy1zcGVjaWFsdHktdHJhbnNjcmlwdC1ob3N0LnRyeWNsb3VkZmxhcmUuY29tLzk4NWNkOGQ4ZWM0ZDQ5MjA0NDM0YzRlYjliYzJjNmNhYWY0MzZjMDYzYjY5NTQ2Y2FhMTkxZDZkNzUwMmJiNzQubXA0KAExPQrXo3AFVEA4AUICZW5ajgEKDnZpZGVvX2ZpbGVfdXJsEnxodHRwczovL2l0cy1zcGVjaWFsdHktdHJhbnNjcmlwdC1ob3N0LnRyeWNsb3VkZmxhcmUuY29tLzk4NWNkOGQ4ZWM0ZDQ5MjA0NDM0YzRlYjliYzJjNmNhYWY0MzZjMDYzYjY5NTQ2Y2FhMTkxZDZkNzUwMmJiNzQubXA0cgJydXgBgAEC",
+      "sentAt": "2026-12-10T09:11:08.640Z",
+      "status": 200,
+      "responseBody": "CuECaHR0cHM6Ly92dHJhbnMuczMtcHJpdmF0ZS5tZHMueWFuZGV4Lm5ldC90dHMvcHJvZC8zYzk4ZmU0M2EzYWY0MDg5YjhkYmY2MGEyYmEwMDczYS5tcDM/WC1BbXotQWxnb3JpdGhtPUFXUzQtSE1BQy1TSEEyNTYmWC1BbXotQ3JlZGVudGlhbD1XakdSRVVjNDdMQlVGWm42cGxsQyUyRjIwMjYxMjEwJTJGdXMtZWFzdC0xJTJGczMlMkZhd3M0X3JlcXVlc3QmWC1BbXotRGF0ZT0yMDI2MTIxMFQwOTExMDhaJlgtQW16LUV4cGlyZXM9NzIwMCZYLUFtei1TaWduZWRIZWFkZXJzPWhvc3QmWC1BbXotU2lnbmF0dXJlPTJmYjIxODUzZTk0N2M2MmQxYjM4NGQwNzQ4ZTliNjAxMGQ3YTkyYWM3OTE1ODM5YTVlOGFkMjIzZWJjODRlOGYRZmZmZmYGVEAgAToJNTA2NzYzOTg4UABYAQ==",
+      "decoded": {
+        "url": "https://vtrans.s3-private.mds.yandex.net/tts/prod/3c98fe43a3af4089b8dbf60a2ba0073a.mp3?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=WjGREUc47LBUFZn6pllC%2F20261210%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261210T091108Z&X-Amz-Expires=7200&X-Amz-SignedHeaders=host&X-Amz-Signature=2fb21853e947c62d1b384d0748e9b6010d7a92ac7915839a5e8ad223ebc84e8f",
+        "duration": 80.1,
+        "status": 1,
+        "translationId": "506763988",
+        "isLivelyVoice": false,
+        "allowToTranslateVideo": true,
+        "statusName": "FINISHED"
+      }
+    }
+  ],
+  "outcome": {
+    "kind": "finished",
+    "polls": 2,
+    "isLivelyVoice": false,
+    "audioHost": "vtrans.s3-private.mds.yandex.net"
+  }
+}

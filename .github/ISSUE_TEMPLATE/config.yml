@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Сервис не переводит конкретное видео / The service does not translate a video
+    url: https://github.com/ilyhalight/voice-over-translation/wiki
+    about: Перевод делает сервис Яндекса. Его ограничения описаны в вики voice-over-translation.

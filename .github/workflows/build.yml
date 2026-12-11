@@ -1,0 +1,45 @@
+# Сборка и проверки на каждое изменение. Компилятор — MinGW-w64 из MSYS2, FFmpeg для проверок — оттуда же.
+name: build
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-ffmpeg
+
+      - name: Настройка
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVOT_REPOSITORY=${{ github.repository }}
+
+      - name: Сборка
+        run: cmake --build build
+
+      - name: Проверки
+        run: ./build/vot-tests.exe --bin "$(cygpath -w /ucrt64/bin)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VOT-windows-x64
+          path: |
+            build/VOT.exe
+            build/vot-cli.exe
+            build/vot-engine.dll
+          if-no-files-found: error

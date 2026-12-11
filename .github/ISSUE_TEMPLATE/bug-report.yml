@@ -1,0 +1,60 @@
+name: Сообщение об ошибке / Bug report
+description: Программа ведёт себя не так, как описано / The app does not behave as described
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Спасибо, что помогаете сделать VOT лучше.
+
+        **Не прикладывайте папку `state`**: в ней ваши входы в Яндекс. Журнал диагностики (`state\logs`) токенов и ссылок не содержит, его можно приложить.
+
+        **Do not attach the `state` folder**: it holds your Yandex sign-ins. The diagnostic log (`state\logs`) contains no tokens or links and is safe to attach.
+  - type: input
+    id: version
+    attributes:
+      label: Версия VOT / VOT version
+      description: Настройки → «Проверка обновлений» / Settings → “Check for updates”
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Версия Windows / Windows version
+      placeholder: Windows 11 23H2
+    validations:
+      required: true
+  - type: dropdown
+    id: voice
+    attributes:
+      label: Озвучка / Voice-over
+      options:
+        - Live Voice
+        - Standard
+        - Не относится / Not applicable
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: Что произошло / What happened
+      description: Что вы делали, что ожидали и что получили. Текст ошибки из столбца «Сведения» или из «Подробностей» — целиком.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Как повторить / Steps to reproduce
+      placeholder: |
+        1. …
+        2. …
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Журнал диагностики / Diagnostic log
+      description: Включите «Журнал диагностики» в настройках, повторите ошибку и вставьте строки из `state\logs`.
+      render: json

@@ -1,0 +1,7 @@
+# Текст хранится с переводами строк LF на любой системе: файлы языков и записи обменов читаются побайтно.
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.rc text eol=lf
+*.png binary
+*.ico binary

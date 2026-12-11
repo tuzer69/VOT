@@ -1,0 +1,133 @@
+#include "engine_host.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <exception>
+#include <utility>
+
+#include "vot_engine.h"
+
+namespace vot::provider {
+
+namespace {
+
+class LoadedEngine : public Engine {
+ public:
+  LoadedEngine(std::unique_ptr<platform::Library> library, Host& host) : library_(std::move(library)), host_(host) {
+    get_info_ = reinterpret_cast<decltype(get_info_)>(library_->symbol("vot_engine_get_info"));
+    create_ = reinterpret_cast<decltype(create_)>(library_->symbol("vot_engine_create"));
+    destroy_ = reinterpret_cast<decltype(destroy_)>(library_->symbol("vot_engine_destroy"));
+    translate_ = reinterpret_cast<decltype(translate_)>(library_->symbol("vot_engine_translate"));
+    if (!get_info_ || !create_ || !destroy_ || !translate_) throw Error("Модуль движка перевода повреждён: в нём нет нужных функций.");
+    const vot_engine_info* info = get_info_();
+    if (!info || info->abi_version != VOT_ENGINE_ABI_VERSION)
+      throw Error("Движок перевода несовместим с этой версией программы (интерфейс " +
+                  std::to_string(info ? info->abi_version : 0) + ", нужен " + std::to_string(VOT_ENGINE_ABI_VERSION) + ").");
+    info_ = {info->engine_version, info->sdk_version, info->abi_version, false};
+    if (info->size >= offsetof(vot_engine_info, features) + sizeof(uint32_t))
+      info_.target_languages = (info->features & VOT_ENGINE_FEATURE_TARGET_LANGUAGE) != 0;
+    vot_host callbacks{};
+    callbacks.size = sizeof callbacks;
+    callbacks.context = this;
+    callbacks.http_post = &http_post;
+    callbacks.now = [](void* self) -> int64_t { return static_cast<LoadedEngine*>(self)->host_.now(); };
+    callbacks.random = [](void* self, uint8_t* out, uint32_t count) -> int32_t {
+      try {
+        const std::string bytes = static_cast<LoadedEngine*>(self)->host_.random_bytes(count);
+        if (bytes.size() != count) return 1;
+        std::copy(bytes.begin(), bytes.end(), out);
+        return 0;
+      } catch (...) {
+        return 1;
+      }
+    };
+    engine_ = create_(&callbacks);
+    if (!engine_) throw Error("Не удалось запустить движок перевода.");
+  }
+  ~LoadedEngine() override { destroy_(engine_); }
+
+  EngineInfo info() const override { return info_; }
+
+  Step translate(const std::string& url, double seconds, const std::string& language, bool live_voice,
+                 const std::string& target) override {
+    if (target != "ru" && !info_.target_languages)
+      throw Error("Установленный движок перевода " + info_.engine_version +
+                  " озвучивает только на русском. Обновите движок или выберите русский язык перевода.");
+    vot_translate_request request{};
+    request.size = sizeof request;
+    request.url = url.c_str();
+    request.duration_seconds = seconds;
+    request.source_language = language.c_str();
+    request.live_voice = live_voice ? 1 : 0;
+    request.target_language = target.c_str();
+    const auto result = std::make_unique<vot_translate_result>();
+    result->size = sizeof(vot_translate_result);
+    pending_ = nullptr;
+    const int32_t code = translate_(engine_, &request, result.get());
+    // Исключение программы (остановка, ожидание входа) было задержано на границе модуля и продолжается здесь.
+    if (pending_) std::rethrow_exception(std::exchange(pending_, nullptr));
+    if (code != 0) throw Error("Движок перевода отклонил запрос.");
+    Step step;
+    switch (result->kind) {
+      case VOT_STEP_WAITING: step.kind = Step::Kind::waiting; break;
+      case VOT_STEP_FINISHED: step.kind = Step::Kind::finished; break;
+      case VOT_STEP_LOGIN_REQUIRED: step.kind = Step::Kind::login_required; break;
+      case VOT_STEP_RATE_LIMITED: step.kind = Step::Kind::rate_limited; break;
+      case VOT_STEP_FAILED: step.kind = Step::Kind::failed; break;
+      case VOT_STEP_LIVE_NOT_CONFIRMED: step.kind = Step::Kind::live_not_confirmed; break;
+      default: step.kind = Step::Kind::transient;
+    }
+    step.remaining_seconds = result->remaining_seconds;
+    step.retry_after_seconds = result->retry_after_seconds;
+    step.live_confirmed = result->live_confirmed != 0;
+    step.audio_url = result->audio_url;
+    step.translation_id = result->translation_id;
+    step.message = result->message;
+    return step;
+  }
+
+ private:
+  static int32_t http_post(void* self, const vot_http_request* request, vot_http_reply* reply) {
+    try {
+      network::Fields headers;
+      for (uint32_t i = 0; i < request->header_count; i++) headers.emplace_back(request->header_names[i], request->header_values[i]);
+      const network::Response response =
+          static_cast<LoadedEngine*>(self)->host_.post(request->url, headers,
+                                                       std::string(reinterpret_cast<const char*>(request->body), request->body_size),
+                                                       request->with_account != 0);
+      reply->status = response.status;
+      reply->retry_after_seconds = -1;
+      if (!response.retry_after.empty() && response.retry_after.find_first_not_of("0123456789") == std::string::npos &&
+          response.retry_after.size() < 8)
+        reply->retry_after_seconds = std::max(1, std::stoi(response.retry_after));
+      reply->write(reply->sink, reinterpret_cast<const uint8_t*>(response.body.data()), uint32_t(response.body.size()));
+      return VOT_HOST_OK;
+    } catch (const network::NetworkError& failure) {
+      reply->fail(reply->sink, failure.what());
+      return VOT_HOST_NETWORK;
+    } catch (...) {
+      pending_ = std::current_exception();
+      return VOT_HOST_ABORT;
+    }
+  }
+
+  std::unique_ptr<platform::Library> library_;
+  Host& host_;
+  EngineInfo info_;
+  vot_engine* engine_ = nullptr;
+  const vot_engine_info* (*get_info_)() = nullptr;
+  vot_engine* (*create_)(const vot_host*) = nullptr;
+  void (*destroy_)(vot_engine*) = nullptr;
+  int32_t (*translate_)(vot_engine*, const vot_translate_request*, vot_translate_result*) = nullptr;
+  static thread_local std::exception_ptr pending_;
+};
+
+thread_local std::exception_ptr LoadedEngine::pending_;
+
+}  // namespace
+
+std::unique_ptr<Engine> Engine::load(const fs::path& module, Host& host) {
+  return std::make_unique<LoadedEngine>(platform::load_library(module), host);
+}
+
+}  // namespace vot::provider
