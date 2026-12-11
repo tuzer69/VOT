@@ -2,6 +2,13 @@
 
 Формат — по [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), номера версий — по [SemVer](https://semver.org/lang/ru/).
 
+## [0.1.1] — 2026-12-11
+
+### Изменено
+
+- Архив релиза готов к запуску: FFmpeg, FFprobe и cloudflared уже лежат в папке `bin`.
+- Версии этих программ закреплены в `scripts/fetch-tools.sh`; проверки при сборке идут именно с ними.
+
 ## [0.1.0] — 2026-12-11
 
 Первая публичная версия.
@@ -22,4 +29,5 @@
 - Проверка новой версии на GitHub: раз в день, 3 дня, 7 дней или месяц.
 - Консольный запуск `vot-cli`.
 
+[0.1.1]: https://github.com/tuzer69/VOT/releases/tag/v0.1.1
 [0.1.0]: https://github.com/tuzer69/VOT/releases/tag/v0.1.0

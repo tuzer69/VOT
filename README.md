@@ -61,16 +61,11 @@ VOT берёт видеофайл или целую папку и добавля
 ## Быстрый старт
 
 1. Скачайте архив из раздела **[Releases][releases]** и распакуйте его в любую папку, куда у вас есть право записи.
-2. Положите в папку `bin` рядом с программой три файла:
+2. Запустите `VOT.exe`, выберите видео или папку и нажмите **«Начать»**.
 
-   | Файл | Откуда взять |
-   | --- | --- |
-   | `ffmpeg.exe`, `ffprobe.exe` | [ffmpeg.org][ffmpeg], сборка для Windows x64 |
-   | `cloudflared.exe` | [релизы cloudflared][cloudflared], файл `cloudflared-windows-amd64.exe`; переименуйте его |
+Больше ничего ставить не нужно: FFmpeg и cloudflared уже лежат в архиве.
 
-3. Запустите `VOT.exe`, выберите видео или папку и нажмите **«Начать»**.
-
-Должна получиться такая папка:
+В папке после распаковки:
 
 ```
 VOT\
@@ -222,7 +217,15 @@ cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DVOT_REPOSITORY=tuzer69/V
 cmake --build build --config Release
 ```
 
-Получаются `VOT.exe`, `vot-cli.exe`, `vot-engine.dll`, а также `vot-tests.exe` и `fake-cloudflared.exe` для проверок. Чтобы запустить собранную программу, положите рядом с ней папку `bin` или задайте переменную окружения `VOT_BIN` с путём к такой папке.
+Получаются `VOT.exe`, `vot-cli.exe`, `vot-engine.dll`, а также `vot-tests.exe` и `fake-cloudflared.exe` для проверок.
+
+Собранной программе нужны FFmpeg, FFprobe и cloudflared. Их скачивает скрипт — тех же версий, что идут в релиз, со сверкой по SHA-256:
+
+```sh
+bash scripts/fetch-tools.sh bin
+```
+
+Положите получившуюся папку `bin` рядом с программой или задайте переменную окружения `VOT_BIN` с путём к ней. Подойдут и другие сборки: [FFmpeg][ffmpeg] для Windows x64 и [cloudflared][cloudflared] (`cloudflared-windows-amd64.exe`, переименовать в `cloudflared.exe`).
 
 | Параметр CMake | Назначение |
 | --- | --- |
@@ -241,7 +244,9 @@ build\vot-tests.exe --bin C:\путь\к\bin
 
 1. Поднимите версию в `CMakeLists.txt` (`project(VOT VERSION x.y.z …)`) и в сведениях о файле `src/desktop/app.rc`, допишите `CHANGELOG.md`.
 2. Поставьте тег `vx.y.z` и отправьте его на GitHub.
-3. Сборка `release` соберёт программу, прогонит проверки и приложит архив к релизу.
+3. Сборка `release` соберёт программу, прогонит проверки и приложит к релизу архив, готовый к запуску.
+
+Версии FFmpeg и cloudflared для архива закреплены в `scripts/fetch-tools.sh`. Чтобы обновить их, поменяйте там номер версии и SHA-256.
 
 Установленные копии увидят релиз при следующей проверке обновлений: тег сравнивается с версией сборки по числам.
 
@@ -290,10 +295,10 @@ VOT не изобретает свой протокол, а повторяет �
 | [vot.js][vot-js] | MIT | Источник протокола сервиса |
 | [libcurl](https://curl.se/libcurl/) | curl | Сетевые запросы, собирается вместе с программой |
 | [JSON for Modern C++](https://github.com/nlohmann/json) | MIT | Разбор JSON, лежит в `third_party` |
-| [FFmpeg](https://ffmpeg.org) | LGPL/GPL, зависит от сборки | Отдельные программы в `bin` |
-| [cloudflared](https://github.com/cloudflare/cloudflared) | Apache 2.0 | Отдельная программа в `bin` |
+| [FFmpeg](https://ffmpeg.org) | GPLv3 (сборка [gyan.dev](https://www.gyan.dev/ffmpeg/builds/) «essentials») | Отдельные программы в `bin`, входят в архив релиза без изменений |
+| [cloudflared](https://github.com/cloudflare/cloudflared) | Apache 2.0 | Отдельная программа в `bin`, входит в архив релиза без изменений |
 
-Тексты лицензий — в папке [`licenses`](licenses).
+Тексты лицензий — в папке [`licenses`](licenses). Точные версии FFmpeg и cloudflared и ссылки на их исходники записаны в `bin\README.txt` внутри архива.
 
 ## Лицензия
 

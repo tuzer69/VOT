@@ -1,4 +1,4 @@
-# Сборка и проверки на каждое изменение. Компилятор — MinGW-w64 из MSYS2, FFmpeg для проверок — оттуда же.
+# Сборка и проверки на каждое изменение. Компилятор — MinGW-w64 из MSYS2; FFmpeg для проверок — тот же, что идёт в релиз.
 name: build
 
 on:
@@ -24,7 +24,10 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
-            mingw-w64-ucrt-x86_64-ffmpeg
+            unzip
+
+      - name: FFmpeg и cloudflared закреплённых версий
+        run: bash scripts/fetch-tools.sh bin
 
       - name: Настройка
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVOT_REPOSITORY=${{ github.repository }}
@@ -33,7 +36,7 @@ jobs:
         run: cmake --build build
 
       - name: Проверки
-        run: ./build/vot-tests.exe --bin "$(cygpath -w /ucrt64/bin)"
+        run: ./build/vot-tests.exe --bin "$(cygpath -w "$PWD/bin")"
 
       - uses: actions/upload-artifact@v4
         with:

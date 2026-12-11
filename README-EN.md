@@ -61,16 +61,11 @@ VOT takes a video file or a whole folder and adds a translated voice-over audio 
 ## Quick start
 
 1. Download the archive from **[Releases][releases]** and unpack it into any folder you can write to.
-2. Put three files into the `bin` folder next to the app:
+2. Run `VOT.exe`, choose a video or a folder and press **Start**.
 
-   | File | Where to get it |
-   | --- | --- |
-   | `ffmpeg.exe`, `ffprobe.exe` | [ffmpeg.org][ffmpeg], a Windows x64 build |
-   | `cloudflared.exe` | [cloudflared releases][cloudflared], the `cloudflared-windows-amd64.exe` file; rename it |
+Nothing else to install: FFmpeg and cloudflared are already in the archive.
 
-3. Run `VOT.exe`, choose a video or a folder and press **Start**.
-
-The folder should look like this:
+The unpacked folder:
 
 ```
 VOT\
@@ -224,7 +219,15 @@ cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DVOT_REPOSITORY=tuzer69/V
 cmake --build build --config Release
 ```
 
-The build produces `VOT.exe`, `vot-cli.exe`, `vot-engine.dll`, plus `vot-tests.exe` and `fake-cloudflared.exe` for the tests. To run the built app, put a `bin` folder next to it or set the `VOT_BIN` environment variable to such a folder.
+The build produces `VOT.exe`, `vot-cli.exe`, `vot-engine.dll`, plus `vot-tests.exe` and `fake-cloudflared.exe` for the tests.
+
+The built app needs FFmpeg, FFprobe and cloudflared. A script downloads them — the same versions that go into the release, verified by SHA-256:
+
+```sh
+bash scripts/fetch-tools.sh bin
+```
+
+Put the resulting `bin` folder next to the app or set the `VOT_BIN` environment variable to it. Other builds work too: [FFmpeg][ffmpeg] for Windows x64 and [cloudflared][cloudflared] (`cloudflared-windows-amd64.exe`, renamed to `cloudflared.exe`).
 
 | CMake option | Purpose |
 | --- | --- |
@@ -243,7 +246,9 @@ No network is needed: the translation service, Yandex ID, GitHub and cloudflared
 
 1. Bump the version in `CMakeLists.txt` (`project(VOT VERSION x.y.z …)`) and in the file version info in `src/desktop/app.rc`, and add an entry to `CHANGELOG.md`.
 2. Create the tag `vx.y.z` and push it to GitHub.
-3. The `release` workflow builds the app, runs the tests and attaches the archive to the release.
+3. The `release` workflow builds the app, runs the tests and attaches a ready-to-run archive to the release.
+
+The FFmpeg and cloudflared versions for the archive are pinned in `scripts/fetch-tools.sh`. To update them, change the version number and the SHA-256 there.
 
 Installed copies will see the release at their next update check: the tag is compared with the build version number by number.
 
@@ -292,10 +297,10 @@ Thanks to the developers of Yandex Browser and Yandex Translate for the service 
 | [vot.js][vot-js] | MIT | Source of the service protocol |
 | [libcurl](https://curl.se/libcurl/) | curl | Network requests, built together with the app |
 | [JSON for Modern C++](https://github.com/nlohmann/json) | MIT | JSON parsing, lives in `third_party` |
-| [FFmpeg](https://ffmpeg.org) | LGPL/GPL, depending on the build | Separate programs in `bin` |
-| [cloudflared](https://github.com/cloudflare/cloudflared) | Apache 2.0 | A separate program in `bin` |
+| [FFmpeg](https://ffmpeg.org) | GPLv3 ([gyan.dev](https://www.gyan.dev/ffmpeg/builds/) “essentials” build) | Separate programs in `bin`, shipped unmodified in the release archive |
+| [cloudflared](https://github.com/cloudflare/cloudflared) | Apache 2.0 | A separate program in `bin`, shipped unmodified in the release archive |
 
-License texts are in the [`licenses`](licenses) folder.
+License texts are in the [`licenses`](licenses) folder. The exact FFmpeg and cloudflared versions and links to their sources are listed in `bin\README.txt` inside the archive.
 
 ## License
 
