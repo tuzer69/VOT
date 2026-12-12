@@ -241,16 +241,30 @@ struct Accounts::Impl {
     throw NeedsLogin(id, "Яндекс просит войти снова. Очередь продолжит работу после входа в этот аккаунт.");
   }
 
+  struct CredentialUpdate {
+    std::optional<Record> current;
+    bool matched;
+  };
+
+  // Сетевой ответ может менять только совпадающие незаблокированные учётные данные.
+  template <typename Change>
+  CredentialUpdate update_credentials_if_current(const Access& expected, Change change) const {
+    const auto guard = lock(expected.account_id);
+    auto current = load(expected.account_id);
+    const bool matched = current && current->matches(expected);
+    if (matched && !current->needs_login && change(*current)) save(*current);
+    return {std::move(current), matched};
+  }
+
   // Устаревший ответ не должен ни подтверждать, ни блокировать новый вход.
   std::optional<Record> finish_check(const Access& checked, bool rejected) const {
-    const auto guard = lock(checked.account_id);
-    auto current = load(checked.account_id);
-    if (!current || !current->matches(checked)) return std::nullopt;
-    if (rejected && !current->needs_login) {
-      current->needs_login = true;
-      save(*current);
-    }
-    return current;
+    auto result = update_credentials_if_current(checked, [rejected](Record& current) {
+      if (!rejected) return false;
+      current.needs_login = true;
+      return true;
+    });
+    if (!result.matched) return std::nullopt;
+    return std::move(result.current);
   }
 
   network::Response post_token(network::Fields form, CancelToken* cancel) const {
@@ -346,23 +360,19 @@ struct Accounts::Impl {
       const int64_t lifetime = number_field(reply, "expires_in");
       renewed.expires_at = lifetime > 0 ? now + lifetime : 0;
       renewed.generation = record.generation + 1;
-      {
-        // Новая пара фиксируется на диске до выдачи работникам.
-        const auto guard = lock(id);
-        const auto disk = load(id);
-        if (!disk) throw Error("Аккаунт удалён.");  // поздний ответ не восстанавливает удалённую запись
-        // Проверка могла заблокировать доступ, пока шёл запрос продления.
-        if (disk->needs_login) demand_login(id);
-        if (!disk->matches(seen)) return disk->credentials();  // более свежий вход не затирается
-        save(renewed);
-      }
-      gate_ptr->failures = 0;
-      gate_ptr->retry_not_before = 0;
-      {
+      const auto result = update_credentials_if_current(seen, [&](Record& current) {
+        current = std::move(renewed);
+        return true;
+      });
+      if (!result.current) throw Error("Аккаунт удалён.");
+      if (result.current->needs_login) demand_login(id);
+      if (result.matched) {
+        gate_ptr->failures = 0;
+        gate_ptr->retry_not_before = 0;
         std::lock_guard guard(mutex);
         gate_ptr->note.clear();
       }
-      return renewed.credentials();
+      return result.current->credentials();
     }
     const std::string error = text_field(reply, "error");
     if (error == "invalid_grant") {

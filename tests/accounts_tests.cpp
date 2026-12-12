@@ -256,6 +256,54 @@ TEST(identity_block_survives_an_inflight_refresh) {
   CHECK_EQ(b.yandex.refresh_calls.load(), 1);
 }
 
+TEST(blocked_new_login_cannot_supply_access_to_an_inflight_refresh) {
+  Bench b;
+  Accounts store = b.open_renewable(), other = b.open();
+  b.login(store, "1001", "anna");
+  const auto original = store.acquire("1001");
+
+  b.yandex.before_refresh_reply = [&] {
+    b.login(other, "1001", "anna");
+    const auto current = other.acquire("1001");
+    CHECK(current.token != original.token);
+    CHECK(current.generation > original.generation);
+    b.yandex.on_profile = [](network::Response) {
+      return FakeYandex::json(200, Json{{"id", "2002"}});
+    };
+    CHECK(other.check("1001").state == State::needs_login);
+  };
+
+  CHECK(throws<accounts::NeedsLogin>([&] { store.recover(original); }));
+  Accounts reopened = b.open();
+  CHECK(reopened.find("1001").value().state == State::needs_login);
+  CHECK(throws<accounts::NeedsLogin>([&] { reopened.acquire("1001"); }));
+  CHECK_EQ(b.yandex.refresh_calls.load(), 1);
+}
+
+TEST(inflight_refresh_returns_the_newer_login) {
+  Bench b;
+  Accounts store = b.open_renewable(), other = b.open();
+  b.login(store, "1001", "anna");
+  const auto original = store.acquire("1001");
+  accounts::Access newer;
+
+  b.yandex.before_refresh_reply = [&] {
+    b.login(other, "1001", "anna");
+    newer = other.acquire("1001");
+    CHECK(newer.token != original.token);
+    CHECK(newer.generation > original.generation);
+  };
+
+  const auto recovered = store.recover(original);
+  CHECK_EQ(recovered.account_id, newer.account_id);
+  CHECK(recovered.token == newer.token);
+  CHECK_EQ(recovered.generation, newer.generation);
+  const auto saved = b.open().acquire("1001");
+  CHECK(saved.token == newer.token);
+  CHECK_EQ(saved.generation, newer.generation);
+  CHECK_EQ(b.yandex.refresh_calls.load(), 1);
+}
+
 TEST(identity_block_survives_failed_scheduled_renewal) {
   Bench b;
   Accounts store = b.open_renewable();
