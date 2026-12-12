@@ -26,8 +26,8 @@ struct Response {
   std::string retry_after;  // заголовок Retry-After, если был
 };
 
-// Retry-After в секундах до следующего запроса. -1, если значение отсутствует, неверно или выходит за int32_t.
-int32_t retry_after_seconds(const std::string& header, int64_t now_seconds);
+// Retry-After в секундах до следующего запроса. -1, если значение отсутствует, неверно или непредставимо.
+int64_t retry_after_seconds(const std::string& header, int64_t now_seconds);
 
 // Запрос не дошёл до сервера или ответ не получен: нет сети, таймаут, отказ прокси.
 // Отличается от ответа сервера с кодом ошибки, который возвращается как Response.

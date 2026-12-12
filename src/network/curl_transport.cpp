@@ -3,9 +3,11 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <fstream>
 #include <limits>
 #include <mutex>
+#include <regex>
 
 #include "../core/platform.hpp"
 
@@ -13,19 +15,53 @@
 
 namespace vot::network {
 
-int32_t retry_after_seconds(const std::string& header, int64_t now_seconds) {
+int64_t retry_after_seconds(const std::string& header, int64_t now_seconds) {
   if (header.empty()) return -1;
   if (header.find_first_not_of("0123456789") == std::string::npos) {
-    int32_t seconds = 0;
+    int64_t seconds = 0;
     const auto parsed = std::from_chars(header.data(), header.data() + header.size(), seconds);
     return parsed.ec == std::errc{} ? seconds : -1;
   }
-  if (header.find(':') == std::string::npos) return -1;
-  const int64_t date = curl_getdate(header.c_str(), nullptr);
+  // HTTP-date целиком: libcurl допускает неразобранный хвост.
+  static const std::regex http_date(
+      "[A-Z][a-z]{2}, ([0-9]{2}) [A-Z][a-z]{2} [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT|"
+      "[A-Z][a-z]{5,8}, ([0-9]{2})-[A-Z][a-z]{2}-([0-9]{2}) [0-9]{2}:[0-9]{2}:[0-9]{2} GMT|"
+      "[A-Z][a-z]{2} [A-Z][a-z]{2} ([ 0-9][0-9]) [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}");
+  std::smatch match;
+  if (!std::regex_match(header, match, http_date)) return -1;
+  using namespace std::chrono;
+  int64_t date;
+  if (match[3].matched) {
+    // В формате RFC 850 двузначный год может отстоять вперёд не более чем на 50 лет.
+    const sys_seconds now{seconds{now_seconds}};
+    const auto today = floor<days>(now);
+    const auto limit = year_month_day{today} + years{50};
+    const int limit_year = int(limit.year());
+    int year = limit_year / 100 * 100 + std::stoi(match[3].str());
+    if (year > limit_year) year -= 100;
+    const auto parse_year = [&](int full_year) {
+      std::string normalized = header;
+      normalized.replace(size_t(match.position(3)), 2, std::to_string(full_year));
+      return curl_getdate(normalized.c_str(), nullptr);
+    };
+    date = parse_year(year);
+    if (sys_seconds{seconds{date}} > sys_days{limit} + (now - today)) date = parse_year(year - 100);
+  } else {
+    date = curl_getdate(header.c_str(), nullptr);
+  }
   if (date == -1) return -1;
+  // libcurl может перенести несуществующий день в следующий месяц.
+  const auto day_text = match[1].matched ? match[1] : match[2].matched ? match[2] : match[4];
+  const bool leap_second = header.find(":60") != std::string::npos;
+  if (leap_second && header.find("23:59:60") == std::string::npos) return -1;
+  const auto day = floor<days>(sys_seconds{seconds{date - leap_second}});
+  const year_month_day calendar{day};
+  constexpr std::string_view weekdays[]{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+  if (int(calendar.year()) < 1900 || unsigned(calendar.day()) != unsigned(std::stoi(day_text.str())) ||
+      !header.starts_with(weekdays[weekday{day}.c_encoding()])) return -1;
   if (date <= now_seconds) return 0;
   const uint64_t delay = uint64_t(date) - uint64_t(now_seconds);
-  return delay <= uint64_t(std::numeric_limits<int32_t>::max()) ? int32_t(delay) : -1;
+  return delay <= uint64_t(std::numeric_limits<int64_t>::max()) ? int64_t(delay) : -1;
 }
 
 namespace {

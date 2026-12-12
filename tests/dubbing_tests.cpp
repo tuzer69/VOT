@@ -446,6 +446,8 @@ TEST(vot_requests_to_try_later_are_retried_only_once) {
 }
 
 TEST(rate_limit_prefers_retry_after_and_preserves_or_defaults_the_delay) {
+  constexpr int64_t initial_time = 1800000000000LL;  // 15 января 2027 г., 08:00 UTC.
+  constexpr int64_t far_future_delay = 40000000000000LL;
   const struct {
     int http;
     const char* retry_after;
@@ -454,10 +456,20 @@ TEST(rate_limit_prefers_retry_after_and_preserves_or_defaults_the_delay) {
   } scenarios[] = {
       {200, "45", "Too many requests, try again in 9 minutes", 45000},
       {200, "0", "Too many requests, try again in 9 minutes", 0},
+      {200, "Fri, 15 Jan 2027 08:00:42 GMT junk", "Too many requests, try again in 9 minutes", 540000},
       {429, "Fri, 15 Jan 2027 08:00:42 GMT", "", 42000},
+      {429, "Friday, 15-Jan-27 08:00:42 GMT", "", 42000},
+      {429, "Wednesday, 15-Jan-70 08:00:42 GMT", "", 1356998442000LL},
+      {429, "Thursday, 15-Dec-77 08:00:42 GMT", "", 0},
+      {429, "Fri Jan 15 08:00:42 2027", "", 42000},
+      {429, "Fri, 15 Jan 2027 08:00:42 GMT junk", "", 300000},
+      {429, "Thu, 15 Jan 2027 08:00:42 GMT", "", 300000},
+      {429, "Tue, 30 Feb 2027 08:00:42 GMT", "", 300000},
       {429, "100000000", "", 100000000000LL},
       {429, "", "", 300000},
-      {429, "2147483648", "", 300000},
+      {429, "2147483648", "", 2147483648000LL},
+      {429, "40000000000", "", far_future_delay},
+      {429, "9223372036854776", "", 300000},
       {200, "", "Too many requests, try again in 48 HOURS", 172800000},
       {200, "", "Too many requests, try again in 0.125 minutes", 7500},
       {200, "", "Too many requests", 300000},
@@ -467,10 +479,14 @@ TEST(rate_limit_prefers_retry_after_and_preserves_or_defaults_the_delay) {
   for (const auto& scenario : scenarios) {
     Stage stage;
     stage.foreign("clip.mp4", 6);
-    std::atomic<int64_t> now{1800000000000LL};  // 15 января 2027 г., 08:00 UTC.
+    std::atomic<int64_t> now{initial_time};
     stage.clock = {[&] { return now.load(); }, [&](int64_t ms, CancelToken* cancel) {
                      if (cancel) cancel->check();
-                     now += ms;
+                     // Первый отрезок дальней паузы прошёл уже после скачка часов.
+                     if (scenario.delay_ms == far_future_delay && now == initial_time && ms == 60000)
+                       now = initial_time + far_future_delay + 1000;
+                     else
+                       now += ms;
                    }};
     stage.service.now = stage.clock.now_ms;
     stage.service.answer = [&](const Asked&, int poll, const std::string&) {
@@ -490,6 +506,7 @@ TEST(rate_limit_prefers_retry_after_and_preserves_or_defaults_the_delay) {
     const int64_t until = saved->at("until").get<int64_t>();
     CHECK_EQ(until, calls[0].at + scenario.delay_ms + 1000);
     CHECK_EQ(calls[1].at, std::max(until, calls[0].at + 1500));
+    if (scenario.delay_ms == far_future_delay) CHECK(run->noted("Пауза Яндекса до "));
   }
 }
 

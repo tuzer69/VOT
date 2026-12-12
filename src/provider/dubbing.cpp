@@ -4,8 +4,10 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <ctime>
 #include <exception>
+#include <utility>
 
 #include "../network/relay.hpp"
 
@@ -163,15 +165,21 @@ class Publisher {
 };
 
 std::string clock_text(int64_t ms) {
-  const std::time_t seconds = std::time_t(ms / 1000);
-  std::tm local{};
-#ifdef _WIN32
-  localtime_s(&local, &seconds);
-#else
-  localtime_r(&seconds, &local);
-#endif
+  const int64_t seconds = ms / 1000;
   char buffer[16];
-  std::strftime(buffer, sizeof buffer, "%H:%M", &local);
+  if (std::in_range<std::time_t>(seconds)) {
+    const std::time_t time = std::time_t(seconds);
+    std::tm local{};
+#ifdef _WIN32
+    const bool converted = localtime_s(&local, &time) == 0;
+#else
+    const bool converted = localtime_r(&time, &local) != nullptr;
+#endif
+    if (converted && std::strftime(buffer, sizeof buffer, "%H:%M", &local)) return buffer;
+  }
+  // Дальний срок может выходить за диапазон системного календаря.
+  const int minutes = int((seconds % 86400 + 86400) % 86400 / 60);
+  std::snprintf(buffer, sizeof buffer, "%02d:%02d UTC", minutes / 60, minutes % 60);
   return buffer;
 }
 

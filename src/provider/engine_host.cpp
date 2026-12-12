@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <exception>
+#include <limits>
 #include <utility>
 
 #include "limiter.hpp"
@@ -97,9 +98,9 @@ class LoadedEngine : public Engine {
       if (step.kind == Step::Kind::rate_limited || delay > 0) {
         step.kind = Step::Kind::rate_limited;
         // Старый модуль передаёт текст подсказки, но может пропустить заголовок из ответа HTTP.
-        const int32_t retry_after = result->retry_after_seconds >= 0 ? result->retry_after_seconds : call_.retry_after_seconds;
+        const int64_t retry_after = result->retry_after_seconds >= 0 ? result->retry_after_seconds : call_.retry_after_seconds;
         step.retry_delay_ms = delay > 0 ? delay : kRateLimitFallbackMs;
-        if (retry_after >= 0) step.retry_delay_ms = int64_t(retry_after) * 1000;
+        if (retry_after >= 0) step.retry_delay_ms = retry_after * 1000;
       } else {
         step.retry_later = asks_to_retry_later(message);
       }
@@ -118,8 +119,10 @@ class LoadedEngine : public Engine {
           host.post(request->url, headers, std::string(reinterpret_cast<const char*>(request->body), request->body_size),
                     request->with_account != 0);
       reply->status = response.status;
-      reply->retry_after_seconds = response.retry_after.empty() ? -1 : network::retry_after_seconds(response.retry_after, host.now());
-      call_.retry_after_seconds = reply->retry_after_seconds;
+      const int64_t retry_after = response.retry_after.empty() ? -1 : network::retry_after_seconds(response.retry_after, host.now());
+      if (retry_after <= std::numeric_limits<int64_t>::max() / 1000) call_.retry_after_seconds = retry_after;
+      reply->retry_after_seconds = call_.retry_after_seconds <= std::numeric_limits<int32_t>::max()
+                                      ? int32_t(call_.retry_after_seconds) : -1;
       reply->write(reply->sink, reinterpret_cast<const uint8_t*>(response.body.data()), uint32_t(response.body.size()));
       return VOT_HOST_OK;
     } catch (const network::NetworkError& failure) {
@@ -141,7 +144,7 @@ class LoadedEngine : public Engine {
   int32_t (*translate_)(vot_engine*, const vot_translate_request*, vot_translate_result*) = nullptr;
   struct HostCall {
     std::exception_ptr pending;
-    int32_t retry_after_seconds = -1;
+    int64_t retry_after_seconds = -1;
   };
   static thread_local HostCall call_;
 };

@@ -44,6 +44,7 @@ CMakeUserPresets.json
 
 # ── Среды разработки и система ──────────────────────────────────────────────────
 .agents/
+.scratch/
 .vs/
 .vscode/
 .idea/
