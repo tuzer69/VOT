@@ -80,7 +80,10 @@ class Accounts {
   Account accept_other_user(const std::string& state);
   void cancel_login(const std::string& state);
 
-  // Проверяет вход запросом к Яндекс ID и возвращает актуальное состояние.
+  // Сверяет ID профиля с сохранённым аккаунтом. При 401/403 допускается одно восстановление.
+  // Чужой ID или повторный отказ блокирует выдачу доступа до нового входа (needs_login).
+  // При сбое сети или некорректном профиле бросает NetworkError без блокировки и отката продления.
+  // Если во время проверки вход сменился, устаревший результат не применяется (Error).
   Account check(const std::string& id, CancelToken* cancel = nullptr);
   void remove(const std::string& id);
 

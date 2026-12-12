@@ -81,6 +81,7 @@ struct FakeYandex : network::Transport {
   std::atomic<bool> offline{false};
   std::string refresh_error;           // принудительный ответ на обновление, например invalid_grant
   std::function<void()> before_refresh_reply;
+  std::function<network::Response(network::Response)> on_profile;
 
   // Пользователь открыл ссылку, вошёл как user и получил код.
   std::string authorize(const std::string& url, const std::string& user, const std::string& login) {
@@ -110,10 +111,16 @@ struct FakeYandex : network::Transport {
       std::string token;
       for (const auto& [name, value] : request.headers)
         if (name == "Authorization") token = value.substr(6);
-      std::lock_guard lock(mutex);
-      const auto it = access_user.find(token);
-      if (it == access_user.end()) return json(401, Json{{"error", "invalid_token"}});
-      return json(200, Json{{"id", it->second}, {"login", logins[it->second]}});
+      network::Response reply;
+      {
+        std::lock_guard lock(mutex);
+        const auto it = access_user.find(token);
+        reply = it == access_user.end() ? json(401, Json{{"error", "invalid_token"}})
+                                       : json(200, Json{{"id", it->second}, {"login", logins[it->second]}});
+      }
+      // Тест может завершить новый вход до доставки старого ответа.
+      if (on_profile) return on_profile(std::move(reply));
+      return reply;
     }
     if (request.url != "https://oauth.yandex.ru/token" || request.method != "POST") throw Failure("неожиданный запрос " + request.url);
     const auto form = parse_form(request.body);

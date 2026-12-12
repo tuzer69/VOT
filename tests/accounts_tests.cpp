@@ -29,6 +29,12 @@ struct Bench {
   ~Bench() { platform::remove_tree(root); }
   fs::path directory() const { return root / "accounts"; }
   Accounts open() { return Accounts(directory(), yandex, clock); }
+  Accounts open_renewable() {
+    Accounts store = open();
+    yandex.secret = "test-secret";
+    store.set_own_client(accounts::OwnClient{"test-client", yandex.secret});
+    return store;
+  }
   accounts::Account login(Accounts& store, const std::string& user, const std::string& name) {
     const auto request = store.begin_login();
     return store.complete_login(request.state, yandex.authorize(request.url, user, name)).account;
@@ -49,6 +55,225 @@ bool throws(Action action) {
     return true;
   }
   return false;
+}
+
+TEST(identity_mismatch_blocks_access_until_relogin_even_after_reopening) {
+  Bench b;
+  Accounts store = b.open_renewable();
+  b.login(store, "1001", "anna");
+  const auto access = store.acquire("1001");
+  b.yandex.on_profile = [](network::Response) {
+    return FakeYandex::json(200, Json{{"id", "2002"}, {"login", "anna"}});
+  };
+  CHECK(store.check("1001").state == State::needs_login);
+  Accounts reopened = b.open();
+  CHECK_EQ(reopened.list().size(), 1u);
+  CHECK(!reopened.find("2002"));
+  CHECK(throws<accounts::NeedsLogin>([&] { reopened.acquire("1001"); }));
+  CHECK(throws<accounts::NeedsLogin>([&] { reopened.recover(access); }));
+  CHECK_EQ(b.yandex.refresh_calls.load(), 0);
+
+  b.yandex.on_profile = {};
+  b.login(reopened, "1001", "anna");
+  CHECK(reopened.check("1001").state == State::ok);
+  CHECK(reopened.acquire("1001").token != access.token);
+}
+
+TEST(identity_mismatch_after_recovery_blocks_only_the_renewed_account) {
+  Bench b;
+  Accounts store = b.open_renewable();
+  b.login(store, "1001", "anna");
+  b.login(store, "1002", "boris");
+  const auto backup = store.acquire("1002");
+  b.yandex.revoke_access(store.acquire("1001").token);
+  b.yandex.on_profile = [](network::Response reply) {
+    if (reply.status != 200) return reply;
+    return FakeYandex::json(200, Json{{"id", "1002"}, {"login", "boris"}});
+  };
+  CHECK(store.check("1001").state == State::needs_login);
+  CHECK(throws<accounts::NeedsLogin>([&] { store.acquire("1001"); }));
+  CHECK_EQ(b.yandex.refresh_calls.load(), 1);
+
+  accounts::BatchGateway gateway(store);
+  CancelToken cancel;
+  CHECK(throws<jobs::LoginRequired>([&] { gateway.acquire("1001", cancel); }));
+  gateway.allow_fallback(true);
+  const auto used = gateway.acquire("1001", cancel);
+  CHECK_EQ(used.account, "1002");
+  CHECK(used.token == backup.token);
+  CHECK_EQ(b.yandex.refresh_calls.load(), 1);
+}
+
+TEST(identity_bad_profile_does_not_block_the_saved_account) {
+  Bench b;
+  Accounts store = b.open();
+  b.login(store, "1001", "anna");
+  const auto access = store.acquire("1001");
+  for (const char* body : {"{", "{}", R"({"id":""})", R"({"id":false})", R"({"id":"  "})"}) {
+    b.yandex.on_profile = [body](network::Response reply) {
+      reply.body = body;
+      return reply;
+    };
+    CHECK(throws<network::NetworkError>([&] { store.check("1001"); }));
+    CHECK(b.open().acquire("1001").token == access.token);
+  }
+  b.yandex.on_profile = [](network::Response) {
+    return FakeYandex::json(200, Json{{"id", 1001}, {"login", "renamed"}});
+  };
+  CHECK(store.check("1001").state == State::ok);
+}
+
+TEST(identity_unavailable_never_confirms_or_blocks_access) {
+  for (bool after_renewal : {false, true}) {
+    Bench b;
+    Accounts store = b.open_renewable();
+    b.login(store, "1001", "anna");
+    for (int status : {429, 503}) {
+      const auto first = store.acquire("1001");
+      if (after_renewal) b.yandex.revoke_access(first.token);
+      b.yandex.on_profile = [status](network::Response reply) {
+        return reply.status == 200 ? FakeYandex::json(status, Json::object()) : reply;
+      };
+      CHECK(throws<network::NetworkError>([&] { store.check("1001"); }));
+      CHECK_EQ(b.open().acquire("1001").generation, first.generation + (after_renewal ? 1 : 0));
+    }
+    CHECK_EQ(b.yandex.refresh_calls.load(), after_renewal ? 2 : 0);
+  }
+}
+
+TEST(identity_only_retries_once_on_rejection) {
+  for (int status : {200, 403}) {
+    Bench b;
+    Accounts store = b.open_renewable();
+    b.login(store, "1001", "anna");
+    int checks = 0;
+    b.yandex.on_profile = [&](network::Response reply) {
+      if (++checks == 1 || status == 403) return FakeYandex::json(403, Json::object());
+      return reply;
+    };
+    const auto expected = status == 200 ? State::ok : State::needs_login;
+    CHECK(store.check("1001").state == expected);
+    CHECK(b.open().find("1001").value().state == expected);
+    CHECK_EQ(checks, 2);
+    CHECK_EQ(b.yandex.refresh_calls.load(), 1);
+  }
+}
+
+TEST(identity_interrupted_recheck_preserves_renewal) {
+  for (bool cancelled : {false, true}) {
+    Bench b;
+    Accounts store = b.open_renewable();
+    b.login(store, "1001", "anna");
+    const auto first = store.acquire("1001");
+    b.yandex.revoke_access(first.token);
+    CancelToken cancel;
+    b.yandex.on_profile = [&](network::Response reply) {
+      if (reply.status != 200) return reply;
+      if (cancelled) {
+        cancel.cancel();
+        cancel.check();
+      }
+      throw network::NetworkError("Связь прервана.");
+    };
+    const auto check = [&] { store.check("1001", &cancel); };
+    if (cancelled) CHECK(throws<Cancelled>(check));
+    else CHECK(throws<network::NetworkError>(check));
+    CHECK(b.open().acquire("1001").generation > first.generation);
+    CHECK_EQ(b.yandex.refresh_calls.load(), 1);
+  }
+}
+
+TEST(identity_misplaced_record_cannot_block_another_account) {
+  Bench b;
+  Accounts store = b.open();
+  b.login(store, "1001", "anna");
+  b.login(store, "1002", "boris");
+  const auto other = store.acquire("1002");
+  // После восстановления из копии под именем первого аккаунта оказалась запись второго.
+  fs::copy_file(b.directory() / "1002.account", b.directory() / "1001.account", fs::copy_options::overwrite_existing);
+  CHECK(throws<Error>([&] { store.check("1001"); }));
+  CHECK(store.acquire("1002").token == other.token);
+}
+
+TEST(identity_late_mismatch_cannot_block_or_confirm_a_new_login) {
+  for (bool remove_first : {false, true}) {
+    Bench b;
+    Accounts store = b.open();
+    b.login(store, "1001", "anna");
+    const auto original = store.acquire("1001");
+    bool replaced = false;
+    b.yandex.on_profile = [&](network::Response reply) {
+      if (replaced) return reply;
+      replaced = true;
+      auto other = b.open();
+      if (remove_first) other.remove("1001");
+      b.login(other, "1001", "anna");
+      return FakeYandex::json(200, Json{{"id", "2002"}});
+    };
+    // Устаревший ответ не даёт оснований подтвердить вход, который не проверялся.
+    CHECK(throws<Error>([&] { store.check("1001"); }));
+    CHECK(replaced);
+    CHECK(store.acquire("1001").token != original.token);
+    CHECK(store.check("1001").state == State::ok);
+  }
+}
+
+TEST(identity_late_rejection_rechecks_the_recreated_login) {
+  Bench b;
+  Accounts store = b.open();
+  b.login(store, "1001", "anna");
+  bool signing_in = false;
+  int checks = 0;
+  b.yandex.on_profile = [&](network::Response reply) {
+    if (signing_in || ++checks > 1) return reply;
+    auto other = b.open();
+    other.remove("1001");
+    signing_in = true;
+    b.login(other, "1001", "anna");
+    signing_in = false;
+    // У новой записи снова первое поколение. Отказ относится к прежнему токену.
+    return FakeYandex::json(401, Json::object());
+  };
+  CHECK(store.check("1001").state == State::ok);
+  CHECK_EQ(checks, 2);
+  CHECK_EQ(b.yandex.refresh_calls.load(), 0);
+}
+
+TEST(identity_block_survives_an_inflight_refresh) {
+  Bench b;
+  Accounts store = b.open_renewable(), other = b.open();
+  b.login(store, "1001", "anna");
+  const auto first = store.acquire("1001");
+  b.yandex.on_profile = [](network::Response) {
+    return FakeYandex::json(200, Json{{"id", "2002"}});
+  };
+  // Другое окно завершает проверку между отправкой запроса продления и его ответом.
+  b.yandex.before_refresh_reply = [&] {
+    CHECK(other.check("1001").state == State::needs_login);
+  };
+  CHECK(throws<accounts::NeedsLogin>([&] { store.recover(first); }));
+  CHECK(throws<accounts::NeedsLogin>([&] { b.open().acquire("1001"); }));
+  CHECK_EQ(b.yandex.refresh_calls.load(), 1);
+}
+
+TEST(identity_block_survives_failed_scheduled_renewal) {
+  Bench b;
+  Accounts store = b.open_renewable();
+  FakeClock earlier;
+  Accounts other(b.directory(), b.yandex, earlier);
+  b.login(store, "1001", "anna");
+  b.clock.time = kStart + 91 * kDay;
+  b.yandex.refresh_error = "temporarily_unavailable";
+  b.yandex.on_profile = [](network::Response) {
+    return FakeYandex::json(200, Json{{"id", "2002"}});
+  };
+  b.yandex.before_refresh_reply = [&] {
+    CHECK(other.check("1001").state == State::needs_login);
+  };
+  // При сбое продления нельзя возвращать прежний доступ, даже если его срок ещё не вышел.
+  CHECK(throws<accounts::NeedsLogin>([&] { store.acquire("1001"); }));
+  CHECK(throws<accounts::NeedsLogin>([&] { b.open().acquire("1001"); }));
+  CHECK_EQ(b.yandex.refresh_calls.load(), 1);
 }
 
 TEST(two_logins_complete_in_any_order_and_survive_restart) {

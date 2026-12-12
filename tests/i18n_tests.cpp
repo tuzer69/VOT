@@ -125,6 +125,9 @@ TEST(messages_of_the_queue_translation_and_accounts_are_covered_by_the_catalog) 
   translated(accounts::describe_state(account, 1790000000));
   account = {};
   translated(accounts::describe_state(account, 1790000000));
+  translated("Яндекс ID вернул некорректный профиль. Повторите проверку позже.");
+  translated("Вход изменился во время проверки. Повторите проверку.");
+  CHECK(contains(translated("Не удалось проверить вход в Яндекс: HTTP 503."), "503"));
 
   // Все события настоящего перевода: целая дорожка, вторая дорожка в файле, кэш, готовый файл, ошибка сервиса.
   Stage stage;

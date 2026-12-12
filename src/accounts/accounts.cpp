@@ -60,6 +60,15 @@ std::string text_field(const Json& object, const char* key) {
   return {};
 }
 
+struct Identity {
+  std::string id, login;
+};
+
+Identity parse_identity(const std::string& body) {
+  const Json profile = Json::parse(body, nullptr, false);
+  return {text_field(profile, "id"), text_field(profile, "login")};
+}
+
 int64_t number_field(const Json& object, const char* key) {
   if (!object.is_object()) return 0;
   const auto it = object.find(key);
@@ -86,6 +95,12 @@ struct Accounts::Record {
   int64_t issued_at = 0, expires_at = 0;
   uint64_t generation = 0;  // растёт при каждой замене учётных данных
   bool needs_login = false;
+
+  Access credentials() const { return {id, access, generation}; }
+  // После удаления и повторного добавления аккаунта номер поколения может совпасть.
+  bool matches(const Access& checked) const {
+    return id == checked.account_id && generation == checked.generation && access == checked.token;
+  }
 
   Json to_json() const {
     return Json{{"version", 1},        {"id", id},                 {"login", login},         {"clientId", client_id},
@@ -147,7 +162,12 @@ struct Accounts::Impl {
       return std::nullopt;  // нет файла, чужой пользователь Windows или повреждённая запись
     }
   }
-  std::optional<Record> load(const std::string& id) const { return load_file(record_file(id)); }
+  std::optional<Record> load(const std::string& id) const {
+    auto record = load_file(record_file(id));
+    // Запись под чужим именем не должна выдавать доступ или менять другой аккаунт.
+    if (record && record->id != id) return std::nullopt;
+    return record;
+  }
   Record require(const std::string& id) const {
     auto record = load(id);
     if (!record) throw Error("Аккаунт не найден. Войдите в Яндекс заново.");
@@ -221,13 +241,16 @@ struct Accounts::Impl {
     throw NeedsLogin(id, "Яндекс просит войти снова. Очередь продолжит работу после входа в этот аккаунт.");
   }
 
-  // Помечает запись, если она всё ещё того поколения, которое было отвергнуто.
-  void mark_needs_login(const std::string& id, uint64_t generation) const {
-    const auto guard = lock(id);
-    auto record = load(id);
-    if (!record || record->generation != generation || record->needs_login) return;
-    record->needs_login = true;
-    save(*record);
+  // Устаревший ответ не должен ни подтверждать, ни блокировать новый вход.
+  std::optional<Record> finish_check(const Access& checked, bool rejected) const {
+    const auto guard = lock(checked.account_id);
+    auto current = load(checked.account_id);
+    if (!current || !current->matches(checked)) return std::nullopt;
+    if (rejected && !current->needs_login) {
+      current->needs_login = true;
+      save(*current);
+    }
+    return current;
   }
 
   network::Response post_token(network::Fields form, CancelToken* cancel) const {
@@ -245,6 +268,18 @@ struct Accounts::Impl {
     return transport.send(request, cancel);
   }
 
+  // Только 401 и 403 допускают восстановление. Другие сбои не свидетельствуют об отзыве доступа.
+  std::optional<Identity> checked_profile(const std::string& token, CancelToken* cancel) const {
+    const auto response = get_identity(token, cancel);
+    if (response.status == 401 || response.status == 403) return std::nullopt;
+    if (response.status != 200)
+      throw network::NetworkError("Не удалось проверить вход в Яндекс: HTTP " + std::to_string(response.status) + ".");
+    auto profile = parse_identity(response.body);
+    if (profile.id.empty() || profile.id.find_first_of(" \t\r\n") != std::string::npos)
+      throw network::NetworkError("Яндекс ID вернул некорректный профиль. Повторите проверку позже.");
+    return profile;
+  }
+
   // Сохраняет новый вход. Поколение продолжает счёт существующей записи того же пользователя.
   Record store_login(Record record) const {
     const auto guard = lock(record.id);
@@ -256,23 +291,31 @@ struct Accounts::Impl {
   }
 
   // Один обмен refresh-токена. force — продлевать, даже если срок планового продления не подошёл.
-  Access renew(const std::string& id, uint64_t seen_generation, bool force, CancelToken* cancel) {
+  Access renew(const Access& seen, bool force, CancelToken* cancel) {
+    const auto& id = seen.account_id;
     const std::shared_ptr<Gate> gate_ptr = gate(id);
     std::lock_guard flight(gate_ptr->flight);
     const Record record = require(id);
     const auto own = own_client();
     const int64_t now = clock.now();
-    const Access current{id, record.access, record.generation};
     if (record.needs_login) demand_login(id);
     // Пока этот поток ждал, вход уже продлил другой поток или другой экземпляр программы.
-    if (record.generation != seen_generation) return current;
+    if (!record.matches(seen)) return record.credentials();
     if (!renewable(record, own)) {
-      if (!force && !expired(record)) return current;
-      mark_needs_login(id, record.generation);
+      if (!force && !expired(record)) return seen;
+      finish_check(seen, true);
       demand_login(id);
     }
-    if (!force && now < gate_ptr->retry_not_before && !expired(record)) return current;
+    if (!force && now < gate_ptr->retry_not_before && !expired(record)) return seen;
 
+    // После сетевого ожидания прежний доступ уже мог быть заблокирован в другом окне.
+    const auto still_valid = [&]() -> std::optional<Access> {
+      if (force) return std::nullopt;
+      const auto latest = require(id);
+      if (latest.needs_login) demand_login(id);
+      if (expired(latest)) return std::nullopt;
+      return latest.credentials();
+    };
     const auto failed = [&](const std::string& reason) {
       gate_ptr->failures++;
       const int64_t delay = std::min<int64_t>(kMaxRetry, kFirstRetry << std::min(gate_ptr->failures - 1, 6));
@@ -290,7 +333,7 @@ struct Accounts::Impl {
     } catch (const network::NetworkError& failure) {
       failed(failure.what());
       // Ещё действующий доступ можно использовать до конца его срока.
-      if (!force && !expired(record)) return current;
+      if (auto valid = still_valid()) return *valid;
       throw;
     }
     const Json reply = Json::parse(response.body, nullptr, false);
@@ -308,10 +351,9 @@ struct Accounts::Impl {
         const auto guard = lock(id);
         const auto disk = load(id);
         if (!disk) throw Error("Аккаунт удалён.");  // поздний ответ не восстанавливает удалённую запись
-        if (disk->generation != record.generation) {
-          if (disk->needs_login) demand_login(id);
-          return {id, disk->access, disk->generation};  // более свежий вход не затирается
-        }
+        // Проверка могла заблокировать доступ, пока шёл запрос продления.
+        if (disk->needs_login) demand_login(id);
+        if (!disk->matches(seen)) return disk->credentials();  // более свежий вход не затирается
         save(renewed);
       }
       gate_ptr->failures = 0;
@@ -320,19 +362,19 @@ struct Accounts::Impl {
         std::lock_guard guard(mutex);
         gate_ptr->note.clear();
       }
-      return {id, renewed.access, renewed.generation};
+      return renewed.credentials();
     }
     const std::string error = text_field(reply, "error");
     if (error == "invalid_grant") {
       // Refresh-токен мог только что использовать другой экземпляр программы. Его результат появится
       // на диске с небольшой задержкой, поэтому отказ не считается окончательным сразу.
       for (int attempt = 0; attempt < 15; attempt++) {
-        if (const auto disk = load(id); disk && disk->generation != record.generation && !disk->needs_login)
-          return {id, disk->access, disk->generation};
+        if (const auto disk = load(id); disk && !disk->matches(seen) && !disk->needs_login)
+          return disk->credentials();
         if (cancel) cancel->check();
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
       }
-      mark_needs_login(id, record.generation);
+      finish_check(seen, true);
       demand_login(id);
     }
     const std::string reason = error == "invalid_client"
@@ -340,7 +382,7 @@ struct Accounts::Impl {
                                    : "Яндекс не продлил вход: HTTP " + std::to_string(response.status) +
                                          (error.empty() ? "" : " " + error) + ".";
     failed(reason);
-    if (!force && !expired(record)) return current;
+    if (auto valid = still_valid()) return *valid;
     if (error == "invalid_client") throw Error(reason);
     throw network::NetworkError(reason);
   }
@@ -425,9 +467,9 @@ Accounts::LoginResult Accounts::complete_login(const std::string& state, const s
   record.expires_at = lifetime > 0 ? now + lifetime : 0;
 
   const network::Response who = impl_->get_identity(record.access, cancel);
-  const Json identity = Json::parse(who.body, nullptr, false);
-  record.id = text_field(identity, "id");
-  record.login = text_field(identity, "login");
+  const auto identity = parse_identity(who.body);
+  record.id = identity.id;
+  record.login = identity.login;
   if (who.status != 200 || record.id.empty())
     throw Error("Яндекс ID не подтвердил вход (HTTP " + std::to_string(who.status) + "). Повторите вход.");
 
@@ -487,20 +529,17 @@ Access Accounts::acquire(const std::string& id, CancelToken* cancel) {
   const auto own = impl_->own_client();
   if (impl_->renewable(record, own)) {
     const int64_t due = Impl::renewal_due(record);
-    if (due && impl_->clock.now() >= due) return impl_->renew(id, record.generation, false, cancel);
+    if (due && impl_->clock.now() >= due) return impl_->renew(record.credentials(), false, cancel);
   }
   if (impl_->expired(record)) {
-    impl_->mark_needs_login(id, record.generation);
+    impl_->finish_check(record.credentials(), true);
     impl_->demand_login(id);
   }
-  return {id, record.access, record.generation};
+  return record.credentials();
 }
 
 Access Accounts::recover(const Access& rejected, CancelToken* cancel) {
-  const Record record = impl_->require(rejected.account_id);
-  if (record.needs_login) impl_->demand_login(record.id);
-  if (record.generation != rejected.generation) return {record.id, record.access, record.generation};
-  return impl_->renew(record.id, record.generation, true, cancel);
+  return impl_->renew(rejected, true, cancel);
 }
 
 void Accounts::maintain(CancelToken* cancel) {
@@ -516,7 +555,7 @@ void Accounts::maintain(CancelToken* cancel) {
   }
   for (const Record& record : due) {
     try {
-      impl_->renew(record.id, record.generation, false, cancel);
+      impl_->renew(record.credentials(), false, cancel);
     } catch (const Cancelled&) {
       throw;
     } catch (const std::exception&) {
@@ -526,26 +565,22 @@ void Accounts::maintain(CancelToken* cancel) {
 }
 
 Account Accounts::check(const std::string& id, CancelToken* cancel) {
-  const auto current = [&] {
-    const auto account = find(id);
-    if (!account) throw Error("Аккаунт не найден. Войдите в Яндекс заново.");
-    return *account;
-  };
+  std::optional<Record> checked;
   try {
     Access access = acquire(id, cancel);
-    network::Response who = impl_->get_identity(access.token, cancel);
-    if (who.status == 401 || who.status == 403) {
-      // Один цикл восстановления: продление, если оно возможно, и повторная проверка.
+    auto profile = impl_->checked_profile(access.token, cancel);
+    if (!profile) {
       access = recover(access, cancel);
-      who = impl_->get_identity(access.token, cancel);
-      if (who.status == 401 || who.status == 403) impl_->mark_needs_login(id, access.generation);
-    } else if (who.status != 200) {
-      throw network::NetworkError("Не удалось проверить вход в Яндекс: HTTP " + std::to_string(who.status) + ".");
+      profile = impl_->checked_profile(access.token, cancel);
     }
+    checked = impl_->finish_check(access, !profile || profile->id != id);
   } catch (const NeedsLogin&) {
-    // Состояние «нужен вход» уже записано; вызывающему достаточно его увидеть.
+    // Успешный вход в другом окне мог уже снять пометку. Его мы не проверяли.
+    auto current = impl_->require(id);
+    if (current.needs_login) checked = std::move(current);
   }
-  return current();
+  if (!checked) throw Error("Вход изменился во время проверки. Повторите проверку.");
+  return impl_->describe(*checked, impl_->own_client());
 }
 
 void Accounts::set_own_client(const std::optional<OwnClient>& client) {
