@@ -1,8 +1,9 @@
 #include "limiter.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
-#include <cmath>
+#include <limits>
 #include <regex>
 #include <thread>
 
@@ -16,11 +17,32 @@ int64_t retry_delay_ms(std::string_view message) {
       "(?:через|retry-after\\s*:|retry\\s+(?:after|in)|again\\s+in)\\s*(\\d+(?:\\.\\d+)?)\\s*(сек|мин|час|дн|sec|min|hour|day)?",
       std::regex::icase);
   std::smatch match;
-  if (!std::regex_search(text, match, hint)) return 300000;
-  const std::string unit = match[2].matched ? match[2].str() : std::string();
-  const auto has = [&](const char* a, const char* b) { return unit.find(a) != std::string::npos || unit.find(b) != std::string::npos; };
-  const int64_t seconds = has("мин", "min") ? 60 : has("час", "hour") ? 3600 : has("дн", "day") ? 86400 : 1;
-  return std::max<int64_t>(1000, int64_t(std::ceil(std::stod(match[1].str()) * double(seconds) * 1000)));
+  if (!std::regex_search(text, match, hint)) return kRateLimitFallbackMs;
+  std::string unit = match[2].str();
+  for (char& c : unit)
+    if (c >= 'A' && c <= 'Z') c = char(c + 32);
+  const int64_t unit_ms = unit == "мин" || unit == "min" ? 60000 :
+                          unit == "час" || unit == "hour" ? 3600000 :
+                          unit == "дн" || unit == "day" ? 86400000 : 1000;
+
+  const std::string number = match[1].str();
+  const size_t point = number.find('.');
+  int64_t units = 0;
+  const auto whole = std::from_chars(number.data(), number.data() + std::min(point, number.size()), units);
+  if (whole.ec != std::errc{}) return kRateLimitFallbackMs;
+  int64_t fraction_ms = 0;
+  if (point != std::string::npos) {
+    // Умножаем десятичную дробь с конца, чтобы сохранить точность до округления вверх.
+    bool round_up = false;
+    for (size_t i = number.size(); i > point + 1; --i) {
+      const int64_t product = (number[i - 1] - '0') * unit_ms + fraction_ms;
+      fraction_ms = product / 10;
+      round_up |= product % 10 != 0;
+    }
+    fraction_ms += round_up;
+  }
+  if (units > (std::numeric_limits<int64_t>::max() - fraction_ms) / unit_ms) return kRateLimitFallbackMs;
+  return std::max<int64_t>(1000, units * unit_ms + fraction_ms);
 }
 
 RequestGate::Clock RequestGate::system_clock() {
@@ -44,7 +66,9 @@ void RequestGate::restore() {
   const auto saved = try_read_json(state_file_);
   if (!saved || !saved->is_object()) return;
   const auto until = saved->find("until");
-  if (until != saved->end() && until->is_number()) blocked_until_ = std::max(blocked_until_, int64_t(until->get<double>()));
+  if (until == saved->end() || !until->is_number_integer()) return;
+  if (until->is_number_unsigned() && until->get<uint64_t>() > uint64_t(std::numeric_limits<int64_t>::max())) return;
+  blocked_until_ = std::max(blocked_until_, until->get<int64_t>());
 }
 
 void RequestGate::wait(CancelToken* cancel) {
@@ -65,19 +89,23 @@ void RequestGate::wait(CancelToken* cancel) {
   }
 }
 
-bool RequestGate::block(int64_t delay_ms) {
+std::optional<int64_t> RequestGate::block(int64_t delay_ms) {
   std::lock_guard lock(mutex_);
   restore();
   const int64_t now = clock_.now_ms();
   const bool started = blocked_until_ <= now;
-  blocked_until_ = std::max(blocked_until_, now + delay_ms + 1000);
+  constexpr int64_t margin = 1000;
+  const int64_t available = std::numeric_limits<int64_t>::max() - std::max<int64_t>(now, 0);
+  if (delay_ms > available - margin) delay_ms = kRateLimitFallbackMs;
+  blocked_until_ = std::max(blocked_until_, now + std::min(delay_ms + margin, available));
   try {
     fs::create_directories(state_file_.parent_path());
     write_json_atomic(state_file_, Json{{"until", blocked_until_}});
   } catch (const std::exception&) {
     // Пауза действует и без записи; после перезапуска её напомнит сам сервис.
   }
-  return started;
+  if (!started) return std::nullopt;
+  return delay_ms;
 }
 
 int64_t RequestGate::blocked_until_ms() {

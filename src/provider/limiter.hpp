@@ -4,10 +4,13 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 
 #include "../core/core.hpp"
 
 namespace vot::provider {
+
+inline constexpr int64_t kRateLimitFallbackMs = 5 * 60 * 1000;
 
 // Сколько миллисекунд ждать по тексту ответа сервиса. 0 — это не ограничение частоты.
 // Правила: «через 5 минут», «Retry-After: 45», «again in 1 hour», иначе 5 минут.
@@ -25,8 +28,8 @@ class RequestGate {
   // Ждёт конца паузы и интервала между запросами, затем резервирует место следующему запросу.
   void wait(CancelToken* cancel);
   // Яндекс ограничил частоту: пауза на delay_ms. Более длинная действующая пауза не сокращается.
-  // Возвращает true, если пауза началась сейчас, а не продлена.
-  bool block(int64_t delay_ms);
+  // Возвращает принятую длительность, если началась новая пауза.
+  std::optional<int64_t> block(int64_t delay_ms);
   int64_t blocked_until_ms();
 
   static Clock system_clock();

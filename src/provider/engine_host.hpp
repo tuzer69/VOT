@@ -12,10 +12,11 @@ namespace vot::provider {
 struct Step {
   enum class Kind { waiting, finished, login_required, rate_limited, transient, failed, live_not_confirmed };
   Kind kind = Kind::transient;
-  int remaining_seconds = 0;    // для waiting: через сколько повторить, по оценке сервиса
-  int retry_after_seconds = -1; // для rate_limited
+  int remaining_seconds = 0;  // для waiting: через сколько повторить, по оценке сервиса
+  int64_t retry_delay_ms = 0;  // для rate_limited
+  bool retry_later = false;    // для failed: сервис просит повторить позже
   bool live_confirmed = false;
-  std::string audio_url, translation_id, message;
+  std::string audio_url, translation_id;
 };
 
 // То, что движок получает от программы. Исключения из этих вызовов прерывают шаг и доходят до вызывающего.

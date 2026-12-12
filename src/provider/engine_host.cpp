@@ -5,11 +5,19 @@
 #include <exception>
 #include <utility>
 
+#include "limiter.hpp"
 #include "vot_engine.h"
 
 namespace vot::provider {
 
 namespace {
+
+bool asks_to_retry_later(std::string_view message) {
+  std::string lower(message);
+  for (char& c : lower)
+    if (c >= 'A' && c <= 'Z') c = char(c + 32);
+  return lower.find("try again later") != std::string::npos || message.find("опробуйте позже") != std::string_view::npos;
+}
 
 class LoadedEngine : public Engine {
  public:
@@ -62,10 +70,10 @@ class LoadedEngine : public Engine {
     request.target_language = target.c_str();
     const auto result = std::make_unique<vot_translate_result>();
     result->size = sizeof(vot_translate_result);
-    pending_ = nullptr;
+    call_ = {};
     const int32_t code = translate_(engine_, &request, result.get());
     // Исключение программы (остановка, ожидание входа) было задержано на границе модуля и продолжается здесь.
-    if (pending_) std::rethrow_exception(std::exchange(pending_, nullptr));
+    if (call_.pending) std::rethrow_exception(std::exchange(call_.pending, nullptr));
     if (code != 0) throw Error("Движок перевода отклонил запрос.");
     Step step;
     switch (result->kind) {
@@ -78,35 +86,47 @@ class LoadedEngine : public Engine {
       default: step.kind = Step::Kind::transient;
     }
     step.remaining_seconds = result->remaining_seconds;
-    step.retry_after_seconds = result->retry_after_seconds;
     step.live_confirmed = result->live_confirmed != 0;
     step.audio_url = result->audio_url;
     step.translation_id = result->translation_id;
-    step.message = result->message;
+    // ABI передаёт подсказки в строке. За границу движка выходят только признаки повтора.
+    if (step.kind == Step::Kind::failed || step.kind == Step::Kind::rate_limited) {
+      std::string_view message(result->message, sizeof result->message);
+      message = message.substr(0, message.find('\0'));
+      const int64_t delay = retry_delay_ms(message);
+      if (step.kind == Step::Kind::rate_limited || delay > 0) {
+        step.kind = Step::Kind::rate_limited;
+        // Старый модуль передаёт текст подсказки, но может пропустить заголовок из ответа HTTP.
+        const int32_t retry_after = result->retry_after_seconds >= 0 ? result->retry_after_seconds : call_.retry_after_seconds;
+        step.retry_delay_ms = delay > 0 ? delay : kRateLimitFallbackMs;
+        if (retry_after >= 0) step.retry_delay_ms = int64_t(retry_after) * 1000;
+      } else {
+        step.retry_later = asks_to_retry_later(message);
+      }
+    }
     return step;
   }
 
  private:
   static int32_t http_post(void* self, const vot_http_request* request, vot_http_reply* reply) {
+    call_.retry_after_seconds = -1;
     try {
       network::Fields headers;
       for (uint32_t i = 0; i < request->header_count; i++) headers.emplace_back(request->header_names[i], request->header_values[i]);
+      Host& host = static_cast<LoadedEngine*>(self)->host_;
       const network::Response response =
-          static_cast<LoadedEngine*>(self)->host_.post(request->url, headers,
-                                                       std::string(reinterpret_cast<const char*>(request->body), request->body_size),
-                                                       request->with_account != 0);
+          host.post(request->url, headers, std::string(reinterpret_cast<const char*>(request->body), request->body_size),
+                    request->with_account != 0);
       reply->status = response.status;
-      reply->retry_after_seconds = -1;
-      if (!response.retry_after.empty() && response.retry_after.find_first_not_of("0123456789") == std::string::npos &&
-          response.retry_after.size() < 8)
-        reply->retry_after_seconds = std::max(1, std::stoi(response.retry_after));
+      reply->retry_after_seconds = response.retry_after.empty() ? -1 : network::retry_after_seconds(response.retry_after, host.now());
+      call_.retry_after_seconds = reply->retry_after_seconds;
       reply->write(reply->sink, reinterpret_cast<const uint8_t*>(response.body.data()), uint32_t(response.body.size()));
       return VOT_HOST_OK;
     } catch (const network::NetworkError& failure) {
       reply->fail(reply->sink, failure.what());
       return VOT_HOST_NETWORK;
     } catch (...) {
-      pending_ = std::current_exception();
+      call_.pending = std::current_exception();
       return VOT_HOST_ABORT;
     }
   }
@@ -119,10 +139,14 @@ class LoadedEngine : public Engine {
   vot_engine* (*create_)(const vot_host*) = nullptr;
   void (*destroy_)(vot_engine*) = nullptr;
   int32_t (*translate_)(vot_engine*, const vot_translate_request*, vot_translate_result*) = nullptr;
-  static thread_local std::exception_ptr pending_;
+  struct HostCall {
+    std::exception_ptr pending;
+    int32_t retry_after_seconds = -1;
+  };
+  static thread_local HostCall call_;
 };
 
-thread_local std::exception_ptr LoadedEngine::pending_;
+thread_local LoadedEngine::HostCall LoadedEngine::call_;
 
 }  // namespace
 

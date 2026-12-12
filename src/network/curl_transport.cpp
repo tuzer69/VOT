@@ -2,7 +2,9 @@
 #include <curl/curl.h>
 
 #include <algorithm>
+#include <charconv>
 #include <fstream>
+#include <limits>
 #include <mutex>
 
 #include "../core/platform.hpp"
@@ -10,6 +12,21 @@
 #include "transport.hpp"
 
 namespace vot::network {
+
+int32_t retry_after_seconds(const std::string& header, int64_t now_seconds) {
+  if (header.empty()) return -1;
+  if (header.find_first_not_of("0123456789") == std::string::npos) {
+    int32_t seconds = 0;
+    const auto parsed = std::from_chars(header.data(), header.data() + header.size(), seconds);
+    return parsed.ec == std::errc{} ? seconds : -1;
+  }
+  if (header.find(':') == std::string::npos) return -1;
+  const int64_t date = curl_getdate(header.c_str(), nullptr);
+  if (date == -1) return -1;
+  if (date <= now_seconds) return 0;
+  const uint64_t delay = uint64_t(date) - uint64_t(now_seconds);
+  return delay <= uint64_t(std::numeric_limits<int32_t>::max()) ? int32_t(delay) : -1;
+}
 
 namespace {
 

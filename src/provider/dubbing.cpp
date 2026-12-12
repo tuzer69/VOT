@@ -107,6 +107,11 @@ class Slots {
 // Временная ссылка перестала работать: часть нужно опубликовать заново.
 struct RouteLost {};
 
+struct TranslationRefused : Error {
+  explicit TranslationRefused(bool retry_later) : Error("Яндекс не смог перевести видео."), retry_later(retry_later) {}
+  bool retry_later;
+};
+
 // Локальный сервер и туннель Cloudflare. Создаются при первой публикации; закрывшийся туннель заменяется новым.
 class Publisher {
  public:
@@ -168,13 +173,6 @@ std::string clock_text(int64_t ms) {
   char buffer[16];
   std::strftime(buffer, sizeof buffer, "%H:%M", &local);
   return buffer;
-}
-
-bool asks_to_retry_later(const std::string& message) {
-  std::string lower = message;
-  for (char& c : lower)
-    if (c >= 'A' && c <= 'Z') c = char(c + 32);
-  return lower.find("try again later") != std::string::npos || message.find("опробуйте позже") != std::string::npos;
 }
 
 std::string safe_name(const std::string& text) {
@@ -319,7 +317,6 @@ struct Dubbing::Impl {
                                  job.request.target);
       }
       job.cancel.check();
-      if (step.kind == Step::Kind::failed && retry_delay_ms(step.message) > 0) step.kind = Step::Kind::rate_limited;
       switch (step.kind) {
         case Step::Kind::finished:
           return {step.audio_url, step.live_confirmed};
@@ -339,16 +336,17 @@ struct Dubbing::Impl {
           break;
         }
         case Step::Kind::rate_limited: {
-          int64_t delay = step.retry_after_seconds > 0 ? int64_t(step.retry_after_seconds) * 1000 : retry_delay_ms(step.message);
-          if (delay <= 0) delay = 300000;
-          if (gate.block(delay)) job.note("Яндекс ограничил частоту. Очередь ждёт " + std::to_string((delay + 999) / 1000) + " с.");
+          if (const auto delay = gate.block(step.retry_delay_ms)) {
+            const int64_t seconds = *delay / 1000 + (*delay % 1000 != 0);
+            job.note("Яндекс ограничил частоту. Очередь ждёт " + std::to_string(seconds) + " с.");
+          }
           if (++limited > 6)
             throw Error("Яндекс продолжает ограничивать частоту. Следующая попытка не раньше " + clock_text(gate.blocked_until_ms()) +
                         "; пауза сохранена и учтётся при повторном запуске.");
           break;
         }
         case Step::Kind::transient:
-          if (++failures > 3) throw Error(mask_secrets(step.message.empty() ? "Сервис перевода не отвечает." : step.message));
+          if (++failures > 3) throw Error("Сервис перевода не отвечает.");
           options.clock.sleep(5000 * failures, &job.cancel);
           break;
         case Step::Kind::live_not_confirmed:
@@ -356,9 +354,9 @@ struct Dubbing::Impl {
           if (job.request.target != "ru")
             throw Error("Сервер не подтвердил Live Voice для языка перевода «" + job.request.target +
                         "». Выберите озвучку Standard или русский язык перевода.");
-          throw Error(mask_secrets(step.message.empty() ? "Сервер не подтвердил Live Voice в готовой дорожке." : step.message));
-        default:
-          throw Error(mask_secrets(step.message.empty() ? "Яндекс не смог перевести видео." : step.message));
+          throw Error("Сервер не подтвердил Live Voice в готовой дорожке.");
+        case Step::Kind::failed:
+          throw TranslationRefused(step.retry_later);
       }
     }
     throw Error("Истёк срок ожидания перевода.");
@@ -373,7 +371,8 @@ struct Dubbing::Impl {
       const fs::path& file;
       ~Cleanup() { remove_quietly(file); }
     } cleanup{partial};
-    int asked_later = 0, lost = 0;
+    bool retried_later = false;
+    int lost = 0;
     for (;;) {
       const Publisher::Route route = publisher.publish(file, job.cancel);
       struct Revoke {
@@ -404,8 +403,9 @@ struct Dubbing::Impl {
         if (++lost > 3) throw Error("Временная ссылка Cloudflare закрывалась несколько раз подряд. Проверьте соединение и повторите.");
         job.note("Временная ссылка закрылась. Часть публикуется заново.");
         continue;
-      } catch (const Error& failure) {
-        if (asked_later++ || !asks_to_retry_later(failure.what())) throw;
+      } catch (const TranslationRefused& failure) {
+        if (retried_later || !failure.retry_later) throw;
+        retried_later = true;
         job.note("Сервис попросил повторить запрос. Следующая попытка через 30 с.");
       }
       publisher.revoke(route);

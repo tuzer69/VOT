@@ -417,24 +417,80 @@ TEST(rate_limit_pauses_requests_and_the_pause_is_saved) {
   for (size_t i = 2; i < calls.size(); i++) CHECK(calls[i].at - calls[i - 1].at >= 1400);
   const Json saved = *try_read_json(stage.layout.state() / "yandex-retry.json");
   CHECK(saved["until"].get<int64_t>() >= calls[0].at + 40000);
+}
 
-  // Сервис просит повторить позже: одна повторная попытка с новой ссылкой, вторая просьба — ошибка файла.
-  Stage later;
-  later.foreign("c.mp4", 6);
-  later.service.answer = [&](const Asked& asked, int, const std::string&) {
-    return later.service.urls().size() == 1 ? Answer::failed("Сервис перегружен, попробуйте позже")
-                                            : Answer::finished(loopback(asked.url), false);
+TEST(vot_requests_to_try_later_are_retried_only_once) {
+  for (const bool succeeds : {true, false}) {
+    Stage stage;
+    stage.foreign("clip.mp4", 6);
+    const auto sleep = stage.clock.sleep;
+    int retry_waits = 0;
+    stage.clock.sleep = [&](int64_t ms, CancelToken* cancel) {
+      if (ms == 30000) retry_waits++;
+      sleep(ms, cancel);
+    };
+    stage.service.answer = [&](const Asked& asked, int, const std::string&) {
+      if (succeeds && stage.service.urls().size() == 2) return Answer::finished(loopback(asked.url), false);
+      return Answer::failed(succeeds ? "Сервис перегружен, попробуйте позже" : "Please TRY AGAIN LATER");
+    };
+
+    const auto run = stage.run(Voice::standard, false, 1);
+    CHECK_EQ(run->recorder->status_of("clip.mp4"), succeeds ? "done" : "error: Яндекс не смог перевести видео.");
+    CHECK(run->noted("Сервис попросил повторить запрос. Следующая попытка через 30 с."));
+    CHECK_EQ(retry_waits, 1);
+    const auto calls = stage.service.translations();
+    CHECK_EQ(calls.size(), 2u);
+    CHECK(calls[0].asked.url != calls[1].asked.url);
+    CHECK(calls[1].at - calls[0].at >= 30000);
+  }
+}
+
+TEST(rate_limit_prefers_retry_after_and_preserves_or_defaults_the_delay) {
+  const struct {
+    int http;
+    const char* retry_after;
+    const char* message;
+    int64_t delay_ms;
+  } scenarios[] = {
+      {200, "45", "Too many requests, try again in 9 minutes", 45000},
+      {200, "0", "Too many requests, try again in 9 minutes", 0},
+      {429, "Fri, 15 Jan 2027 08:00:42 GMT", "", 42000},
+      {429, "100000000", "", 100000000000LL},
+      {429, "", "", 300000},
+      {429, "2147483648", "", 300000},
+      {200, "", "Too many requests, try again in 48 HOURS", 172800000},
+      {200, "", "Too many requests, try again in 0.125 minutes", 7500},
+      {200, "", "Too many requests", 300000},
+      {200, "", "Too many requests, try again in 999999999999999999999 days", 300000},
+      {200, "", "Too many requests, try again in 9223372036854775.807 seconds", 300000},
   };
-  const auto retried = later.run(Voice::standard, false);
-  CHECK_EQ(retried->recorder->status_of("c.mp4"), "done");
-  CHECK_EQ(later.service.urls().size(), 2u);
-  CHECK(retried->noted("попросил повторить"));
-  Stage refused;
-  refused.foreign("d.mp4", 6);
-  refused.service.answer = [](const Asked&, int, const std::string&) { return Answer::failed("Please try again later"); };
-  const auto failed = refused.run(Voice::standard, false);
-  CHECK(contains(failed->recorder->status_of("d.mp4"), "try again later"));
-  CHECK_EQ(refused.service.urls().size(), 2u);
+  for (const auto& scenario : scenarios) {
+    Stage stage;
+    stage.foreign("clip.mp4", 6);
+    std::atomic<int64_t> now{1800000000000LL};  // 15 января 2027 г., 08:00 UTC.
+    stage.clock = {[&] { return now.load(); }, [&](int64_t ms, CancelToken* cancel) {
+                     if (cancel) cancel->check();
+                     now += ms;
+                   }};
+    stage.service.now = stage.clock.now_ms;
+    stage.service.answer = [&](const Asked&, int poll, const std::string&) {
+      if (poll != 1) return Answer::failed("");
+      Answer limited = Answer::failed(scenario.message);
+      limited.http = scenario.http;
+      limited.retry_after = scenario.retry_after;
+      return limited;
+    };
+
+    const auto run = stage.run(Voice::standard, false, 1);
+    CHECK_EQ(run->recorder->status_of("clip.mp4"), "error: Яндекс не смог перевести видео.");
+    const auto calls = stage.service.translations();
+    CHECK_EQ(calls.size(), 2u);
+    const auto saved = try_read_json(stage.layout.state() / "yandex-retry.json");
+    CHECK(saved.has_value());
+    const int64_t until = saved->at("until").get<int64_t>();
+    CHECK_EQ(until, calls[0].at + scenario.delay_ms + 1000);
+    CHECK_EQ(calls[1].at, std::max(until, calls[0].at + 1500));
+  }
 }
 
 TEST(lost_tunnel_route_is_published_again) {
@@ -490,7 +546,7 @@ TEST(long_track_is_translated_in_parts_and_unfinished_parts_resume) {
     return poll < 2 ? Answer::waiting() : Answer::finished(loopback(asked.url), true);
   };
   const auto first = stage.run(Voice::live);
-  CHECK(contains(first->recorder->status_of("long.mkv"), "Не удалось перевести часть"));
+  CHECK_EQ(first->recorder->status_of("long.mkv"), "error: Яндекс не смог перевести видео.");
   CHECK(!fs::exists(stage.root / "out" / "long.mkv"));
   {
     std::lock_guard lock(mutex);

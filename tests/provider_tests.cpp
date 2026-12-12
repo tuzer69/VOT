@@ -203,12 +203,10 @@ TEST(engine_module_classifies_failures_and_keeps_one_session) {
   host.replies = {{429, "", "45", false}};
   const Step limited = step();
   CHECK(limited.kind == Step::Kind::rate_limited);
-  CHECK_EQ(limited.retry_after_seconds, 45);
+  CHECK_EQ(limited.retry_delay_ms, 45000);
   // Сбой сети и ошибка сервера временные.
   host.replies = {{200, "", "", true}};
-  const Step offline = step();
-  CHECK(offline.kind == Step::Kind::transient);
-  CHECK(contains(offline.message, "Сеть недоступна"));
+  CHECK(step().kind == Step::Kind::transient);
   host.replies = {{502, "bad gateway", "", false}};
   CHECK(step().kind == Step::Kind::transient);
   CHECK_EQ(sessions(), 1);
@@ -316,6 +314,16 @@ TEST(shared_pause_respects_the_provider_delay_and_survives_restart) {
       stopped = true;
     }
     CHECK(stopped);
+  }
+  // Дальний срок сохраняется с точностью до миллисекунды и после чтения из файла.
+  constexpr int64_t far_deadline = 9007199254740993LL;
+  {
+    provider::RequestGate gate(state, clock);
+    gate.block(far_deadline - now - 1000);
+  }
+  {
+    provider::RequestGate restarted(state, clock);
+    CHECK_EQ(restarted.blocked_until_ms(), far_deadline);
   }
   platform::remove_tree(root);
 }

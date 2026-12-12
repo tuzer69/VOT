@@ -385,6 +385,90 @@ TEST(waiting_for_login_and_provider_pause_do_not_use_up_the_part_deadline) {
   CHECK(saved["until"].get<int64_t>() >= calls[0].at + 2400000);
 }
 
+TEST(batch_reports_its_own_reason_for_a_vot_failure) {
+  Stage stage;
+  stage.foreign("lesson.mp4", 6);
+  stage.service.answer = [](const Asked&, int, const std::string&) {
+    return Answer::failed("OAuth synthetic-vot-token https://diagnostics.invalid/synthetic-vot-url: чужой текст");
+  };
+  const fs::path logs = stage.layout.state() / "logs";
+  jobs::Journal journal(logs);
+  journal.set_enabled(true);
+  Recorder observer;
+  provider::Dubbing dubbing(stage.options(1), stage.service);
+  Batch batch(stage.layout, batch_request(stage, Voice::standard, 1, stage.root / "out", false), observer, &journal,
+              &dubbing);
+  batch.start();
+  batch.wait();
+
+  CHECK_EQ(stage.service.translations().size(), 1u);
+  CHECK_EQ(observer.items.size(), 1u);
+  const auto report = try_read_json(observer.summary.report);
+  CHECK(report.has_value());
+  const auto& reported = report->at("items").at(0);
+  const std::string log = all_text(logs);
+  for (const char* marker : {"synthetic-vot-token", "synthetic-vot-url", "чужой текст"}) {
+    CHECK(!contains(observer.items.front().error, marker));
+    CHECK(!contains(report->dump(), marker));
+    CHECK(!contains(log, marker));
+  }
+  const std::string reason = "Яндекс не смог перевести видео.";
+  CHECK_EQ(observer.items.front().status, "error");
+  CHECK_EQ(observer.items.front().error, reason);
+  CHECK_EQ(reported.at("status").get<std::string>(), "error");
+  CHECK_EQ(reported.at("error").get<std::string>(), reason);
+  CHECK(contains(log, "\"event\":\"item\""));
+  CHECK(contains(log, "\"status\":\"error\""));
+  CHECK(contains(log, "\"error\":\"" + reason + "\""));
+}
+
+TEST(batch_reports_each_failed_part_and_uses_the_first_by_part_order) {
+  Stage stage;
+  const fs::path source = stage.source_root / "long.mkv";
+  fs::create_directories(stage.source_root);
+  stage.ffmpeg({"-f", "lavfi", "-i", "color=s=64x64:r=2:d=1300", "-f", "lavfi", "-i", "sine=f=330:r=22050:d=1300",
+                "-af", "volume=0:enable='between(t,430,431.5)+between(t,880,882)'", "-metadata:s:a:0", "language=eng",
+                "-c:a", "aac", "-b:a", "16k", "-c:v", "libx264", "-preset", "ultrafast", to_utf8(source)});
+  Watcher watcher;
+  const std::string first = "Часть 1 из 3 не переведена: Яндекс не смог перевести видео.";
+  const std::string second = "Часть 2 из 3 не переведена: Сервис перевода не отвечает.";
+  stage.service.answer = [&](const Asked& asked, int, const std::string&) {
+    if (std::abs(asked.duration - 430.75) < 1) {
+      // Первая часть завершается позже второй. Итог должен учитывать порядок частей.
+      CHECK(eventually([&] { return watcher.noted("Часть 2 из 3 не переведена") == 1; }));
+      return Answer::failed("OAuth synthetic-part-token https://diagnostics.invalid/synthetic-part-url");
+    }
+    Answer unavailable;
+    unavailable.http = 502;
+    return unavailable;
+  };
+  const fs::path logs = stage.layout.state() / "logs";
+  jobs::Journal journal(logs);
+  journal.set_enabled(true);
+  provider::Dubbing dubbing(stage.options(3), stage.service);
+  Batch batch(stage.layout, batch_request(stage, Voice::standard, 3, stage.root / "out", false), watcher, &journal,
+              &dubbing);
+  batch.start();
+  batch.wait();
+
+  CHECK_EQ(stage.service.urls().size(), 3u);
+  CHECK_EQ(stage.service.translations().size(), 9u);  // Один обычный отказ и два исчерпанных временных сбоя.
+  CHECK_EQ(watcher.status_of("long.mkv"), "error: Яндекс не смог перевести видео.");
+  CHECK_EQ(watcher.noted(first), 1);
+  CHECK_EQ(watcher.noted(second), 1);
+  const auto report = try_read_json(watcher.summary.report);
+  CHECK(report.has_value());
+  CHECK_EQ(report->at("items").at(0).at("error").get<std::string>(), "Яндекс не смог перевести видео.");
+  const std::string log = all_text(logs);
+  for (const auto& note : {first, second}) CHECK(contains(log, "\"message\":\"" + note + "\""));
+  CHECK(contains(log, "\"error\":\"Яндекс не смог перевести видео.\""));
+  for (const char* marker : {"synthetic-part-token", "synthetic-part-url"}) {
+    CHECK_EQ(watcher.noted(marker), 0);
+    CHECK(!contains(report->dump(), marker));
+    CHECK(!contains(log, marker));
+  }
+}
+
 TEST(all_journal_and_cache_combinations_hold_on_the_translation_path) {
   for (const bool journal_on : {false, true})
     for (const bool cache_on : {false, true}) {
