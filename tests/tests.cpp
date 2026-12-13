@@ -1,5 +1,6 @@
 // Проверки этапа 1. Работают с настоящими FFmpeg и FFprobe и временными файлами, без сети.
 // Запуск: vot-tests [--bin <каталог с ffmpeg и ffprobe>] [фильтр по имени теста]
+// Аргумент --list-tests выводит имена зарегистрированных тестов без их запуска.
 // Без --bin инструменты берутся из папки bin рядом с программой или из папки, названной в VOT_BIN.
 #include <algorithm>
 #include <atomic>
@@ -636,13 +637,19 @@ int main(int argc, char** argv) {
   std::vector<std::string> args(argv + 1, argv + argc);
 #endif
   std::string filter;
+  bool list_tests = false;
   for (size_t i = 0; i < args.size(); i++) {
     if (args[i] == "--bin" && i + 1 < args.size()) real_bin = fs::absolute(from_utf8(args[++i]));
+    else if (args[i] == "--list-tests") list_tests = true;
     else filter = args[i];
   }
 #ifdef _WIN32
   SetConsoleOutputCP(CP_UTF8);  // сообщения — UTF-8; иначе консоль покажет их в своей кодировке
 #endif
+  if (list_tests) {
+    for (const Test& test : tests()) std::cout << test.name << '\n';
+    return 0;
+  }
   if (platform::case_insensitive_paths()) {
     const auto has_tools = [](const fs::path& directory) {
       return fs::exists(directory / platform::tool_name("ffmpeg")) && fs::exists(directory / platform::tool_name("ffprobe"));
