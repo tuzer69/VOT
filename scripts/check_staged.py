@@ -1,12 +1,31 @@
 """Быстрые проверки VOT. Читаем только пути и содержимое из индекса Git."""
 
+import posixpath
+import re
 import subprocess
 import sys
+from bisect import bisect_left, bisect_right
 from pathlib import PurePosixPath
 
 
 STATE_FILES = {"settings.json", "history.json", "update.json", "yandex-retry.json"}
 LANG = PurePosixPath("src/desktop/lang")
+JOBS = ("src", "jobs")
+JOBS_FORBIDDEN_MODULES = {"accounts", "provider", "network", "desktop", "cli"}
+CPP_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp"}
+CPP_BLOCK_COMMENT = r"/\*(?:[^*]|\*(?!/))*\*/"
+CPP_SPACE = rf"(?:[ \t\f\v]|{CPP_BLOCK_COMMENT})*"
+# Идём по исходнику слева направо, чтобы комментарии и литералы скрывали похожие на директивы строки.
+CPP_TOKENS = re.compile(
+  rf"^{CPP_SPACE}(?P<directive>#|%:){CPP_SPACE}include{CPP_SPACE}"
+  r'(?:"(?P<quoted>[^"\n]+)"|<(?P<angled>[^>\n]+)>)'
+  rf"|//[^\n]*|{CPP_BLOCK_COMMENT}|/\*[\s\S]*\Z"
+  r'|(?<!\w)(?:u8|u|U|L)?R"(?P<raw_delimiter>[^()\s\\]{0,16})\('
+  # Апострофы в числах служат разделителями разрядов.
+  r"|(?:[0-9]|\.[0-9])(?:[\w.]|'(?=\w))*"
+  r"""|"(?:\\[^\n]|[^"\\\n])*"|'(?:\\[^\n]|[^'\\\n])+'""",
+  re.MULTILINE,
+)
 
 
 def git(*args, data=None):
@@ -69,6 +88,47 @@ def check_catalog(path, lines):
       seen[key] = number
 
 
+def cpp_includes(text):
+  # Продолжения строк убираются до разбора. Позиции нужны для исходных номеров строк.
+  splices = [match.start() for match in re.finditer(r"\\\n", text)]
+  logical_splices = [offset - 2 * index for index, offset in enumerate(splices)]
+  logical = text.replace("\\\n", "")
+  line, previous = 1, 0
+  match = CPP_TOKENS.search(logical)
+  while match is not None:
+    end = match.end()
+    delimiter = match["raw_delimiter"]
+    if delimiter is not None:
+      # В сыром литерале обратная косая черта с переводом строки сохраняется.
+      closing = f'){delimiter}"'
+      start = end + 2 * bisect_right(logical_splices, end)
+      close = text.find(closing, start)
+      if close < 0:
+        return
+      close += len(closing)
+      end = close - 2 * bisect_left(splices, close)
+    elif match["directive"]:
+      start = match.start("directive")
+      original = start + 2 * bisect_right(logical_splices, start)
+      line += text.count("\n", previous, original)
+      previous = original
+      yield line, match["quoted"] or match["angled"]
+    match = CPP_TOKENS.search(logical, end)
+
+
+def check_jobs(path, text):
+  for line, header in cpp_includes(text):
+    include = header.replace("\\", "/").casefold()
+    # Поддерживаем пути от каталога файла, корня репозитория и src.
+    for root in (path.parent.as_posix(), ".", "src"):
+      parts = posixpath.normpath(posixpath.join(root, include)).split("/", 2)
+      if len(parts) == 3 and parts[0] == "src" and parts[1] in JOBS_FORBIDDEN_MODULES:
+        yield (f"A9 {path}:{line}: src/jobs не может подключать src/{parts[1]} через #include ({header}). "
+               "Используйте контракт партии (AccountGateway, DubProvider или BatchObserver), "
+               "а реализацию подключите в вызывающем коде.")
+        break
+
+
 def check_text(path, data, attr):
   catalog = path.parent == LANG and path.suffix == ".txt"
   if b"\0" in data[:8000]:
@@ -89,13 +149,16 @@ def check_text(path, data, attr):
     yield f"A26 {path}: в индексе есть CR. Используйте LF и повторите git add."
   if text and not text.endswith("\n"):
     yield f"A26 {path}: нет перевода строки в конце файла. Добавьте завершающий LF."
-  lines = text.replace("\r\n", "\n").split("\n")
+  text = text.replace("\r\n", "\n")
+  lines = text.split("\n")
   if path.suffix.lower() != ".md":
     for number, line in enumerate(lines, 1):
       if line.endswith((" ", "\t")):
         yield f"A26 {path}:{number}: лишние пробелы или табуляция в конце строки. Удалите их."
   if catalog:
     yield from check_catalog(path, lines)
+  if path.parts[:2] == JOBS and path.suffix.lower() in CPP_SUFFIXES:
+    yield from check_jobs(path, text)
 
 
 def problems():

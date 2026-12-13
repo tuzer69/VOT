@@ -47,6 +47,88 @@ class PreCommitTests(unittest.TestCase):
       self.assertIn(error, output)
     return output
 
+  def test_a9_reads_the_index(self):
+    name = "src/jobs/batch.cpp"
+    bad = b'#include "batch.hpp"\n#include "../accounts/accounts.hpp"\n'
+    good = b'#include "batch.hpp"\n#include "../core/core.hpp"\n'
+    file = self.stage(name, bad)
+    file.write_bytes(good)
+    self.hook(f"A9 {name}:2", "../accounts/accounts.hpp", "AccountGateway")
+
+    self.stage(name, good)
+    file.write_bytes(bad)
+    self.hook()
+
+  def test_a9_ignores_comments_and_literals(self):
+    name = "src/jobs/example.cpp"
+    example = r'''// #include "../accounts/accounts.hpp"
+/*
+#include "../provider/dubbing.hpp"
+*/
+const auto count = 1'000;
+const auto example = u8R"doc(
+#include "../network/transport.hpp"
+)do\
+c"
+#include "../desktop/ui.hpp"
+)doc";
+const auto continued = "text with an escaped \"quote\" \
+#include <cli/example.hpp>";
+// Следующая физическая строка тоже часть комментария. \
+#include "../accounts/accounts.hpp"
+'''.encode()
+    self.stage(name, example)
+    self.hook()
+
+    self.stage(name, example + b'#include "../accounts/accounts.hpp"\n')
+    line = example.count(b"\n") + 1
+    output = self.hook(f"A9 {name}:{line}")
+    self.assertEqual(output.count("A9 "), 1, output)
+
+  def test_a9_reports_direct_includes_in_nested_sources(self):
+    name = "src/jobs/папка с пробелами/example.inl"
+    self.stage(name, r'''#include "local.hpp"
+# include "../.././accounts/accounts.hpp"
+#in\
+clude <provider/dubbing.hpp>
+/* Комментарий
+*/ # /* пробел */ include "src/./network/transport.hpp"
+%:include <src/jobs/../desktop/ui.hpp>
+#include "..\..\cli\entry.hpp"
+'''.encode())
+    locations = [(2, "accounts"), (3, "provider"), (6, "network"), (7, "desktop"), (8, "cli")]
+    output = self.hook(*(f"A9 {name}:{line}: src/jobs не может подключать src/{module}"
+                         for line, module in locations))
+    self.assertEqual(output.count("A9 "), len(locations), output)
+
+  def test_a9_allows_local_dependencies_and_adapters(self):
+    self.stage("src/jobs/batch.hpp", b'''#include <thread>
+#include "journal.hpp"
+#include "../core/core.hpp"
+#include "../results/results.hpp"
+#include "../media/media.hpp"
+#include "../network/../results/results.hpp"
+#include "local/network/transport.hpp"
+''')
+    self.stage("src/accounts/batch_gateway.hpp", b'#include "../jobs/batch.hpp"\n')
+    self.stage("src/jobs_extra/example.cpp", b'#include "../network/transport.hpp"\n')
+    self.hook()
+
+  def test_a9_rejects_forbidden_includes_in_headers(self):
+    header = "src/jobs/batch.hpp"
+    uppercase_header = "src/jobs/details.HPP"
+    self.stage(header, b'''#include "../accounts/accounts.hpp"
+#include "../Network/transport.hpp"
+''')
+    self.stage(uppercase_header, b'#include "../provider/dubbing.hpp"\n')
+    self.hook(f"A9 {header}:1: src/jobs не может подключать src/accounts",
+              f"A9 {header}:2: src/jobs не может подключать src/network",
+              f"A9 {uppercase_header}:1: src/jobs не может подключать src/provider")
+
+  def test_a9_allows_include_examples_in_documentation(self):
+    self.stage("src/jobs/notes.md", b'```cpp\n#include "../network/transport.hpp"\n```\n')
+    self.hook()
+
   def test_a16_forced_add_and_removal(self):
     blocked = ["demo/STATE/log.bin", "a.account", "a.dpapi", "a.SECRET", "settings.json",
                "history.json", "sub/update.json", "yandex-retry.json"]
