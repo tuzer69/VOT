@@ -1,0 +1,8 @@
+#!/bin/sh
+for python in python3 python; do
+  if command -v "$python" >/dev/null 2>&1; then
+    exec "$python" -X utf8 -B scripts/check_staged.py
+  fi
+done
+echo "VOT: для проверки индекса установите Python 3 и добавьте его в PATH." >&2
+exit 1
