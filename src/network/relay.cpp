@@ -9,14 +9,19 @@
 #include <ws2tcpip.h>
 using socket_t = SOCKET;
 #define VOT_CLOSE closesocket
+constexpr auto send_flags = 0;
+constexpr auto stop_writing = SD_SEND, stop_both = SD_BOTH;
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 using socket_t = int;
 #define VOT_CLOSE ::close
+constexpr auto send_flags = MSG_NOSIGNAL;
+constexpr auto stop_writing = SHUT_WR, stop_both = SHUT_RDWR;
 #endif
 
 namespace vot::network {
@@ -32,13 +37,51 @@ void keep_private(socket_t socket) {
 #endif
 }
 
+// Ограничиваем простой внутри recv/send, а не длительность передачи всего файла.
+void limit_idle_time(socket_t client) {
+#ifdef _WIN32
+  const DWORD timeout = 30000;
+#else
+  const timeval timeout{30, 0};
+#endif
+  const auto* value = reinterpret_cast<const char*>(&timeout);
+  if (setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, value, sizeof timeout) ||
+      setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, value, sizeof timeout))
+    throw Error("не удалось ограничить время ожидания клиента");
+}
+
 void send_all(socket_t socket, const char* data, size_t size) {
   while (size) {
-    const auto sent = send(socket, data, int(std::min<size_t>(size, 1 << 20)), 0);
+    const auto sent = send(socket, data, int(std::min<size_t>(size, 1 << 20)), send_flags);
     if (sent <= 0) throw Error("соединение закрыто");
     data += sent;
     size -= size_t(sent);
   }
+}
+
+// У всех ответов есть Content-Length. Даём клиенту дочитать ответ и закрыться первым:
+// на Windows даже shutdown(SD_SEND) сразу после send может оборвать чтение на loopback.
+// Если клиент сам ждёт EOF или продолжает слать данные, срок не продлевается.
+void finish_response(socket_t client) {
+  using namespace std::chrono;
+  const auto deadline = steady_clock::now() + seconds(2);
+  for (;;) {
+    const auto left = ceil<milliseconds>(deadline - steady_clock::now());
+    if (left.count() <= 0) break;
+    pollfd input{client, POLLIN, 0};
+#ifdef _WIN32
+    const int ready = WSAPoll(&input, 1, int(left.count()));
+#else
+    const int ready = poll(&input, 1, int(left.count()));
+#endif
+    if (ready < 0) throw Error("ошибка ожидания клиента");
+    if (!ready) break;
+    char extra[4096];
+    const auto got = recv(client, extra, sizeof extra, 0);
+    if (got < 0) throw Error("соединение закрыто");
+    if (!got) break;
+  }
+  shutdown(client, stop_writing);
 }
 
 // Диапазон байтов по заголовку Range. false — диапазон некорректен.
@@ -83,7 +126,7 @@ FileServer::FileServer() {
   acceptor_ = std::thread([listener, shared = shared_] {
     for (;;) {
       const socket_t client = accept(listener, nullptr, nullptr);
-      if (shared->stopping) {
+      if (shared->stopping.cancelled()) {
         if (client != socket_t(-1)) VOT_CLOSE(client);
         return;
       }
@@ -91,7 +134,9 @@ FileServer::FileServer() {
       keep_private(client);
       shared->active++;
       std::thread([client, shared] {
+        const int subscription = shared->stopping.subscribe([client] { shutdown(client, stop_both); });
         try {
+          limit_idle_time(client);
           std::string request;
           char buffer[4096];
           while (request.find("\r\n\r\n") == std::string::npos && request.size() < 16384) {
@@ -134,7 +179,7 @@ FileServer::FileServer() {
                 std::ifstream in(file, std::ios::binary);
                 in.seekg(std::streamoff(start));
                 std::vector<char> chunk(1 << 16);
-                for (uint64_t left = end - start + 1; left && in && !shared->stopping;) {
+                for (uint64_t left = end - start + 1; left && in && !shared->stopping.cancelled();) {
                   in.read(chunk.data(), std::streamsize(std::min<uint64_t>(left, chunk.size())));
                   const size_t got = size_t(in.gcount());
                   if (!got) break;
@@ -145,9 +190,11 @@ FileServer::FileServer() {
               }
             }
           }
+          if (!shared->stopping.cancelled()) finish_response(client);
         } catch (const std::exception&) {
           // Клиент оборвал соединение: это его право.
         }
+        shared->stopping.unsubscribe(subscription);
         VOT_CLOSE(client);
         shared->active--;
       }).detach();
@@ -156,7 +203,7 @@ FileServer::FileServer() {
 }
 
 FileServer::~FileServer() {
-  shared_->stopping = true;
+  shared_->stopping.cancel();
   {
     std::lock_guard lock(shared_->mutex);
     shared_->routes.clear();

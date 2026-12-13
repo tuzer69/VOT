@@ -25,7 +25,7 @@ class FileServer {
     std::map<std::string, fs::path> routes;
     std::atomic<uint64_t> served{0};
     std::atomic<int> active{0};
-    std::atomic<bool> stopping{false};
+    CancelToken stopping;
   };
   std::shared_ptr<Shared> shared_ = std::make_shared<Shared>();
   intptr_t listener_ = -1;

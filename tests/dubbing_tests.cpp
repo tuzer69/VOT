@@ -6,6 +6,15 @@
 #include <set>
 #include <thread>
 
+#ifdef _WIN32
+#include <winsock2.h>
+#else
+#include <arpa/inet.h>
+#include <cerrno>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
 #include "../src/network/relay.hpp"
 #include "../src/provider/dubbing.hpp"
 #include "fake_vot.hpp"
@@ -80,6 +89,119 @@ TEST(file_server_serves_only_published_files_with_ranges) {
     missing = contains(failure.what(), "HTTP 404");
   }
   CHECK(missing);
+}
+
+namespace {
+
+// Управляем чтением и закрытием сокета независимо от Content-Length.
+struct LocalClient {
+#ifdef _WIN32
+  const SOCKET socket = ::socket(AF_INET, SOCK_STREAM, 0);
+#else
+  const int socket = ::socket(AF_INET, SOCK_STREAM, 0);
+#endif
+
+  LocalClient() = default;
+  LocalClient(const LocalClient&) = delete;
+  LocalClient& operator=(const LocalClient&) = delete;
+
+  ~LocalClient() {
+#ifdef _WIN32
+    closesocket(socket);
+#else
+    close(socket);
+#endif
+  }
+
+  void request(int port, const std::string& path, bool complete = true) const {
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = htons(uint16_t(port));
+    const int window = 65536;
+    CHECK_EQ(setsockopt(socket, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&window), sizeof window), 0);
+    CHECK_EQ(connect(socket, reinterpret_cast<sockaddr*>(&address), sizeof address), 0);
+    const std::string text = "GET " + path + " HTTP/1.1\r\nHost: localhost\r\n" + (complete ? "\r\n" : "");
+    CHECK_EQ(send(socket, text.data(), int(text.size()), 0), int(text.size()));
+  }
+
+  std::string read_chunk() const {
+    fd_set readers;
+    FD_ZERO(&readers);
+    FD_SET(socket, &readers);
+    timeval timeout{4, 0};
+    CHECK_EQ(select(int(socket + 1), &readers, nullptr, nullptr, &timeout), 1);
+    char buffer[257];
+    const auto got = recv(socket, buffer, sizeof buffer, 0);
+    if (got < 0) {
+#ifdef _WIN32
+      const int error = WSAGetLastError();
+#else
+      const int error = errno;
+#endif
+      throw Failure("Ошибка чтения ответа локального сервера: " + std::to_string(error));
+    }
+    return std::string(buffer, size_t(got));
+  }
+
+  std::string read_headers() const {
+    std::string response;
+    while (response.find("\r\n\r\n") == std::string::npos) {
+      const auto chunk = read_chunk();
+      CHECK(!chunk.empty());
+      response += chunk;
+    }
+    return response;
+  }
+};
+
+}  // namespace
+
+TEST(file_server_delivers_the_full_response_to_a_slow_reader) {
+  Fixture fixture;
+  const auto file = fixture.root / "audio.mp4";
+  const std::string content(100000, 'x');
+  std::ofstream(file, std::ios::binary) << content;
+  network::FileServer server;
+  LocalClient client;
+  client.request(server.port(), server.publish(file));
+  // Клиент не закрывает соединение первым. Сервер должен передать всё тело и прислать EOF.
+  auto response = client.read_headers();
+  while (true) {
+    const auto chunk = client.read_chunk();
+    if (chunk.empty()) break;
+    response += chunk;
+  }
+  CHECK(response.starts_with("HTTP/1.1 200 OK\r\n"));
+  CHECK(contains(response, "\r\nContent-Length: 100000\r\n"));
+  CHECK(response.substr(response.find("\r\n\r\n") + 4) == content);
+}
+
+TEST(file_server_handles_disconnect_and_stops_with_blocked_clients) {
+  Fixture fixture;
+  const auto file = fixture.root / "audio.mp4";
+  std::ofstream(file, std::ios::binary) << std::string(8 << 20, 'x');
+  auto server = std::make_unique<network::FileServer>();
+  const auto path = server->publish(file);
+  {
+    LocalClient aborted;
+    aborted.request(server->port(), path);
+    CHECK(!aborted.read_chunk().empty());
+    const linger reset{1, 0};
+    CHECK_EQ(setsockopt(aborted.socket, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&reset), sizeof reset), 0);
+  }
+  // При остановке один клиент не закончил запрос, другой ждёт EOF, третий не читает тело.
+  LocalClient incomplete, waiting, stalled;
+  incomplete.request(server->port(), path, false);
+  waiting.request(server->port(), "/");
+  CHECK(waiting.read_headers().starts_with("HTTP/1.1 404 Not Found\r\n"));
+  stalled.request(server->port(), path);
+  CHECK(stalled.read_headers().starts_with("HTTP/1.1 200 OK\r\n"));
+  const auto start = std::chrono::steady_clock::now();
+  server.reset();
+  CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(1));
+  CHECK(waiting.read_chunk().empty());
+  CHECK(fs::remove(file));
 }
 
 TEST(tunnel_reports_its_address_and_failures) {
