@@ -12,6 +12,7 @@ permissions:
 
 jobs:
   windows:
+    name: windows-release
     runs-on: windows-latest
     defaults:
       run:
@@ -27,6 +28,7 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-python
             unzip
             zip
 
@@ -41,13 +43,15 @@ jobs:
         run: bash scripts/fetch-tools.sh bin
 
       - name: Настройка
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVOT_REPOSITORY=${{ github.repository }}
+        run: >-
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+          -DCMAKE_REQUIRE_FIND_PACKAGE_Python3=ON -DVOT_REPOSITORY=${{ github.repository }}
 
       - name: Сборка
         run: cmake --build build
 
       - name: Проверки
-        run: ./build/vot-tests.exe --bin "$(cygpath -w "$PWD/bin")"
+        run: python -B scripts/run_tests.py --no-build --build-dir build --config Release --bin "$(cygpath -w "$PWD/bin")"
 
       - name: Архив
         run: |

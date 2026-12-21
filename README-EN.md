@@ -236,11 +236,13 @@ Put the resulting `bin` folder next to the app or set the `VOT_BIN` environment 
 
 ### Tests
 
+Testing an existing build requires Python 3.8 or later. Run this from the project root.
+
 ```bat
-build\vot-tests.exe --bin C:\path\to\bin
+python scripts/run_tests.py --no-build --config Release --bin "C:\path\to\bin"
 ```
 
-No network is needed: the translation service, Yandex ID, GitHub and cloudflared are replaced with fakes, while FFmpeg is the real one. A second argument filters tests by name.
+The runner starts local HTTP and SOCKS5 servers. The translation service, Yandex ID, GitHub and cloudflared are replaced with fakes, while FFmpeg is the real one. See [CONTRIBUTING.md](CONTRIBUTING.md#собрать-и-проверить) for build and filter options.
 
 ### Releasing a new version
 

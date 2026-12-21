@@ -21,6 +21,9 @@ import threading
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = [sys.executable, "-I", "-X", "utf8", "-u", str(ROOT / "tests" / "net_fixture.py")]
 NETWORK_TEST = "network_transport_reaches_servers_directly_and_through_socks5"
+SYMLINK_TEST = "output_reached_through_a_link_to_the_sources_is_rejected"
+RUN_DIRECTORY = "VOT_TEST_RUN_DIR"
+STATUSES = {"passed", "failed", "skipped"}
 ADDRESSES = {
   "VOT_TEST_HTTP": r"http://127\.0\.0\.1:(\d{1,5})",
   "VOT_TEST_SOCKS": r"socks5://[^/@:\s]+:[^/@\s]+@127\.0\.0\.1:(\d{1,5})",
@@ -32,8 +35,8 @@ class RunError(Exception):
 
 
 @contextmanager
-def child(command, env, stderr=None):
-  with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr) as process:
+def child(command, env, *, stdout=None, stderr=None):
+  with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr) as process:
     try:
       yield process
     finally:
@@ -71,49 +74,78 @@ def read_addresses(process, timeout):
   return addresses
 
 
-def read_results(stream):
-  counts = None
+def read_report(path):
+  try:
+    report = json.loads(path.read_text(encoding="utf-8"))
+    counts, results = report["counts"], report["results"]
+  except FileNotFoundError:
+    raise RunError("Нет итогового отчёта vot-tests") from None
+  except (OSError, ValueError, TypeError, KeyError) as error:
+    raise RunError("Не удалось прочитать отчёт vot-tests") from error
+  if (not isinstance(counts, dict) or counts.keys() != STATUSES
+      or any(type(value) is not int or value < 0 for value in counts.values())):
+    raise RunError("Неверные итоговые счётчики в отчёте vot-tests")
+  if not isinstance(results, list):
+    raise RunError("Неверный список результатов vot-tests")
   verdicts = {}
-  for raw in stream:
-    # vot-tests стирает строку «... имя» возвратом каретки перед вердиктом.
-    line = raw.decode("utf-8", "replace").rstrip("\r\n").rsplit("\r", 1)[-1]
-    print(line, flush=True)
-    summary = re.fullmatch(r"(\d+) passed, (\d+) failed, (\d+) skipped, \d+ с", line)
-    if summary:
-      if counts is not None:
-        raise RunError("Повторная итоговая строка vot-tests")
-      counts = tuple(map(int, summary.groups()))
-    result = re.fullmatch(r"(ok|skip|FAIL) +(\w+) +\(\d+\.\d+ с\)", line)
-    if result:
-      verdict, name = result.groups()
-      if counts is not None or name in verdicts:
-        raise RunError(f"Повторный результат или результат после итоговой строки vot-tests: {name}")
-      verdicts[name] = verdict
+  for result in results:
+    if not isinstance(result, dict):
+      raise RunError("Неверный результат в отчёте vot-tests")
+    name, status = result.get("name"), result.get("status")
+    if not isinstance(name, str) or not isinstance(status, str) or status not in STATUSES:
+      raise RunError("Неверное имя или статус в отчёте vot-tests")
+    if name in verdicts:
+      raise RunError(f"Повторный результат vot-tests: {name}")
+    verdicts[name] = status
   return counts, verdicts
 
 
 def run_binary(command, env):
-  with child(command, env) as process:
-    counts, verdicts = read_results(process.stdout)
-    return process.wait(), counts, verdicts
+  with tempfile.TemporaryDirectory(prefix="vot-tests-") as directory:
+    report_path = Path(directory) / "results.json"
+    test_env = {**env, RUN_DIRECTORY: directory}
+    with child([*command, "--report", str(report_path)], test_env) as process:
+      code = process.wait()
+    try:
+      counts, verdicts = read_report(report_path)
+    except RunError:
+      if not code:
+        raise
+      return code, None, {}
+    return code, counts, verdicts
 
 
-def registered_tests(command, env):
-  listing = subprocess.run([*command, "--list-tests"], env=env, stdin=subprocess.DEVNULL,
+def run_with_network(command, env, timeout):
+  # Клиент намеренно обрывает /slow. Показываем журнал серверов, если сетевой тест не прошёл.
+  with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as log:
+    verdicts = {}
+    try:
+      with child(FIXTURE, env, stdout=subprocess.PIPE, stderr=log) as process:
+        addresses = read_addresses(process, timeout)
+        code, counts, verdicts = run_binary(command, {**env, **addresses})
+      return code, counts, verdicts
+    finally:
+      if verdicts.get(NETWORK_TEST) != "passed":
+        log.seek(0)
+        sys.stderr.write(log.read())
+
+
+def registered_tests(command, env, selection):
+  listing = subprocess.run([*command, "--list-tests", *selection], env=env, stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, encoding="utf-8", errors="replace")
   if listing.returncode:
     raise RunError(f"Не удалось получить список тестов vot-tests (код {listing.returncode})")
   names = listing.stdout.splitlines()
   if not names:
+    if selection:
+      raise RunError("В выборке не найдено ни одного теста")
     raise RunError("vot-tests не зарегистрировал ни одного теста")
   if len(set(names)) != len(names) or any(not re.fullmatch(r"\w+", name) for name in names):
     raise RunError("vot-tests вернул неверный список зарегистрированных тестов")
   return set(names)
 
 
-def validate_results(expected, counts, verdicts):
-  if counts is None:
-    raise RunError("Нет итоговой строки vot-tests")
+def validate_results(expected, counts, verdicts, *, require_symlink_test):
   missing = expected - verdicts.keys()
   unexpected = verdicts.keys() - expected
   if missing or unexpected:
@@ -124,64 +156,58 @@ def validate_results(expected, counts, verdicts):
       details.append("лишние результаты: " + ", ".join(sorted(unexpected)))
     raise RunError("Результаты vot-tests расходятся со списком тестов. " + ". ".join(details))
   totals = Counter(verdicts.values())
-  if counts != (totals["ok"], totals["FAIL"], totals["skip"]):
-    raise RunError("Счётчики итоговой строки vot-tests расходятся с результатами отдельных тестов")
-  if totals["FAIL"]:
+  if counts != {status: totals[status] for status in STATUSES}:
+    raise RunError("Счётчики отчёта vot-tests расходятся с результатами отдельных тестов")
+  if totals["failed"]:
     return 1
   # Допустимы только пропуски из-за особенностей платформы.
-  optional = {"output_reached_through_a_link_to_the_sources_is_rejected"}
+  optional = set() if require_symlink_test else {SYMLINK_TEST}
   if os.name != "nt":
     optional.add("missing_ffmpeg_is_named_before_any_file_is_touched")
-  skipped_required = {name for name, result in verdicts.items() if result == "skip"} - optional
+  skipped_required = {name for name, result in verdicts.items() if result == "skipped"} - optional
   if skipped_required:
     raise RunError("Пропущены обязательные тесты: " + ", ".join(sorted(skipped_required)))
-  if not totals["ok"]:
+  if not totals["passed"]:
     raise RunError("Не выполнено ни одного теста")
   return 0
 
 
-def run(command, name_filter, timeout):
-  env = {key: value for key, value in os.environ.items() if key not in ADDRESSES}
-  expected = registered_tests(command, env)
-  if name_filter:
-    # В tests/tests.cpp фильтр — подстрока имени с учётом регистра.
-    expected = {name for name in expected if name_filter in name}
-    if not expected:
-      raise RunError("В выборке не найдено ни одного теста")
-    command = [*command, name_filter]
-  elif NETWORK_TEST not in expected:
+def run(command, name_filter, timeout, *, require_symlink_test=False):
+  run_variables = {*ADDRESSES, RUN_DIRECTORY}
+  env = {key: value for key, value in os.environ.items() if key not in run_variables}
+  selection = ["--filter", name_filter] if name_filter else []
+  expected = registered_tests(command, env, selection)
+  if not selection and NETWORK_TEST not in expected:
     raise RunError(f"В реестре vot-tests отсутствует обязательный сетевой тест {NETWORK_TEST}")
+  if require_symlink_test and SYMLINK_TEST not in expected:
+    raise RunError(f"В реестре vot-tests отсутствует обязательный тест символьной ссылки {SYMLINK_TEST}")
+  command = [*command, *selection]
   if NETWORK_TEST in expected:
-    # Клиент намеренно обрывает /slow. Сохраняем stderr до вердикта
-    # сетевого теста, чтобы его штатная отмена не мешала разбору других сбоев.
-    with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as log:
-      verdicts = {}
-      try:
-        with child(FIXTURE, env, stderr=log) as process:
-          addresses = read_addresses(process, timeout)
-          code, counts, verdicts = run_binary(command, {**env, **addresses})
-      finally:
-        if verdicts.get(NETWORK_TEST) != "ok":
-          log.seek(0)
-          sys.stderr.write(log.read())
+    code, counts, verdicts = run_with_network(command, env, timeout)
   else:
     code, counts, verdicts = run_binary(command, env)
-  return code if code else validate_results(expected, counts, verdicts)
+  if code:
+    return code
+  return validate_results(expected, counts, verdicts, require_symlink_test=require_symlink_test)
 
 
-def build_test_executable(build_dir, config):
+def build_tests(build_dir, config):
   print(f"Сборка vot-tests в {build_dir} ({config})", flush=True)
   subprocess.run(["cmake", "-S", str(ROOT), "-B", str(build_dir), "-DBUILD_TESTING=ON"], check=True)
   subprocess.run(["cmake", "--build", str(build_dir), "--config", config, "--target", "vot-tests"], check=True)
-  # CTest знает точный путь к цели для текущего генератора и выбранной конфигурации.
-  discovery = subprocess.run(
-    ["ctest", "--test-dir", str(build_dir), "-C", config, "--show-only=json-v1", "-R", "^vot-tests$"],
-    check=True, stdout=subprocess.PIPE, encoding="utf-8")
+
+
+def test_executable(build_dir, config):
+  locations = build_dir / "CMakeFiles" / "vot-test-runner"
+  location = locations / f"vot-tests-{config}.path"
+  if not location.is_file():
+    location = locations / "vot-tests.path"
   try:
-    [test] = json.loads(discovery.stdout)["tests"]
-    exe = Path(test["command"][0])
-  except (ValueError, KeyError, TypeError, IndexError):
-    raise RunError(f"CTest не вернул путь к цели vot-tests для конфигурации {config}") from None
+    exe = Path(location.read_text(encoding="utf-8").rstrip("\n"))
+  except FileNotFoundError:
+    raise RunError(f"CMake не указал путь к vot-tests в {build_dir} ({config}). Настройте и соберите тесты.") from None
+  except UnicodeError as error:
+    raise RunError(f"Не удалось прочитать путь к vot-tests в {location}") from error
   if not exe.is_absolute() or not exe.is_file():
     raise RunError(f"Не найден исполняемый файл vot-tests из выбранной сборки: {exe}")
   return exe
@@ -204,20 +230,25 @@ def main(argv=None):
   parser.add_argument("filter", nargs="?", default="", help="подстрока имени теста")
   parser.add_argument("--build-dir", type=Path, default=ROOT / "build", help="каталог сборки CMake (build)")
   parser.add_argument("--config", default="Release", help="конфигурация многоконфигурационной сборки (Release)")
+  parser.add_argument("--no-build", action="store_true", help="запустить vot-tests из готовой сборки")
   parser.add_argument("--bin", type=Path, help="каталог с ffmpeg и ffprobe")
   parser.add_argument("--startup-timeout", type=float, default=10, help="ожидание серверов в секундах (10)")
+  parser.add_argument("--require-symlink-test", action="store_true", help="требовать прохождения теста символьной ссылки")
   args = parser.parse_args(argv)
   if not 0 < args.startup_timeout <= threading.TIMEOUT_MAX:
     parser.error(f"--startup-timeout должен быть больше 0 и не больше {threading.TIMEOUT_MAX} с")
 
   try:
-    exe = build_test_executable(args.build_dir.resolve(), args.config)
+    build_dir = args.build_dir.resolve()
+    if not args.no_build:
+      build_tests(build_dir, args.config)
+    exe = test_executable(build_dir, args.config)
     tools = args.bin or default_tools_directory()
     command = [str(exe)]
     if tools is not None:
       command.extend(["--bin", str(tools.resolve())])
     print(f"Запуск {exe}", flush=True)
-    return run(command, args.filter, args.startup_timeout)
+    return run(command, args.filter, args.startup_timeout, require_symlink_test=args.require_symlink_test)
   except subprocess.CalledProcessError as error:
     print(f"{Path(error.cmd[0]).name} завершился с кодом {error.returncode}", file=sys.stderr)
     return error.returncode

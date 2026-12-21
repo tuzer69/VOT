@@ -1,4 +1,4 @@
-# Сборка и проверки на каждое изменение. Компилятор — MinGW-w64 из MSYS2; FFmpeg для проверок — тот же, что идёт в релиз.
+# Сборка и проверки на каждое изменение. На Windows — MinGW-w64 из MSYS2 и FFmpeg той же версии, что в релизе.
 name: build
 
 on:
@@ -24,19 +24,25 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-python
             unzip
+
+      - name: Проверки скрипта запуска тестов
+        run: python -B tests/runner_tests.py -v
 
       - name: FFmpeg и cloudflared закреплённых версий
         run: bash scripts/fetch-tools.sh bin
 
       - name: Настройка
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVOT_REPOSITORY=${{ github.repository }}
+        run: >-
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+          -DCMAKE_REQUIRE_FIND_PACKAGE_Python3=ON -DVOT_REPOSITORY=${{ github.repository }}
 
       - name: Сборка
         run: cmake --build build
 
       - name: Проверки
-        run: ./build/vot-tests.exe --bin "$(cygpath -w "$PWD/bin")"
+        run: python -B scripts/run_tests.py --no-build --build-dir build --config Release --bin "$(cygpath -w "$PWD/bin")"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -46,3 +52,27 @@ jobs:
             build/vot-cli.exe
             build/vot-engine.dll
           if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Проверки скрипта запуска тестов
+        run: python3 -B tests/runner_tests.py -v
+
+      - name: FFmpeg и FFprobe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Настройка
+        run: >-
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DBUILD_TESTING=ON -DVOT_REPOSITORY="$GITHUB_REPOSITORY"
+
+      - name: Сборка переносимых целей
+        run: cmake --build build --target vot-tests
+
+      - name: Проверки
+        run: python3 -B scripts/run_tests.py --no-build --build-dir build --config Release --require-symlink-test

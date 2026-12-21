@@ -234,11 +234,13 @@ bash scripts/fetch-tools.sh bin
 
 ### Проверки
 
+Для проверки готовой сборки нужен Python 3.8 или новее. Запустите команду из корня проекта.
+
 ```bat
-build\vot-tests.exe --bin C:\путь\к\bin
+python scripts/run_tests.py --no-build --config Release --bin "C:\путь\к\bin"
 ```
 
-Сеть не нужна: сервис перевода, Яндекс ID, GitHub и cloudflared заменены подменами, FFmpeg используется настоящий. Вторым аргументом можно дать часть имени теста.
+Скрипт запускает локальные серверы HTTP и SOCKS5. Сервис перевода, Яндекс ID, GitHub и cloudflared заменены подменами, FFmpeg используется настоящий. Параметры сборки и фильтрации описаны в [CONTRIBUTING.md](CONTRIBUTING.md#собрать-и-проверить).
 
 ### Выпуск новой версии
 
