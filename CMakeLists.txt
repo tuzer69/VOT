@@ -2,7 +2,7 @@
 # Целевая поставка — MSVC, x64:
 #   cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 #   cmake --build build --config Release
-#   ctest --test-dir build -C Release --output-on-failure
+#   python scripts/run_tests.py --no-build --config Release
 cmake_minimum_required(VERSION 3.20)
 project(VOT VERSION 0.1.1 LANGUAGES CXX)
 
@@ -151,8 +151,15 @@ if(WIN32)
 endif()
 
 include(CTest)
+# Сбрасываем пути от прежних конфигураций, включая сборки с отключёнными тестами.
+set(vot_test_locations "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/vot-test-runner")
+file(GLOB vot_previous_locations LIST_DIRECTORIES false "${vot_test_locations}/vot-tests*.path")
+if(vot_previous_locations)
+  file(REMOVE ${vot_previous_locations})
+endif()
 if(BUILD_TESTING)
-  add_executable(vot-tests tests/tests.cpp tests/accounts_tests.cpp tests/provider_tests.cpp
+  add_executable(vot-tests tests/runner.cpp tests/tests.cpp tests/batch_tests.cpp
+    tests/accounts_tests.cpp tests/provider_tests.cpp
     tests/dubbing_tests.cpp tests/stage4_tests.cpp tests/target_tests.cpp tests/i18n_tests.cpp
     tests/auto_tests.cpp tests/updates_tests.cpp tests/source_videos_tests.cpp)
   target_link_libraries(vot-tests PRIVATE vot_updates vot_i18n)
@@ -165,9 +172,19 @@ if(BUILD_TESTING)
   # Проверки этапа 4 запускают консольную программу из того же каталога.
   add_dependencies(vot-tests fake-cloudflared vot-cli)
   target_compile_definitions(vot-tests PRIVATE VOT_FIXTURES="${CMAKE_SOURCE_DIR}/tests/fixtures")
-  if(WIN32)
-    add_test(NAME vot-tests COMMAND vot-tests --bin "${CMAKE_SOURCE_DIR}/bin")
-  else()
-    add_test(NAME vot-tests COMMAND vot-tests)
+
+  get_property(vot_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+  set(vot_test_name "vot-tests")
+  if(vot_multi_config)
+    string(APPEND vot_test_name "-$<CONFIG>")
   endif()
+  file(GENERATE OUTPUT "${vot_test_locations}/${vot_test_name}.path" CONTENT "$<TARGET_FILE:vot-tests>\n")
+
+  # Python нужен для прогона, поэтому сборка остаётся доступной и без него.
+  find_package(Python3 3.8 QUIET COMPONENTS Interpreter)
+  if(NOT Python3_Interpreter_FOUND)
+    set(Python3_EXECUTABLE python)
+  endif()
+  add_test(NAME vot-tests COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/scripts/run_tests.py"
+    --no-build --build-dir "${CMAKE_CURRENT_BINARY_DIR}" --config "$<CONFIG>")
 endif()

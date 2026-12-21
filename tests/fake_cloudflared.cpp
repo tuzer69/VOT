@@ -1,12 +1,13 @@
 // Подмена cloudflared для проверок: ведёт себя как Quick Tunnel, но в сеть не выходит.
 // Адрес «туннеля» содержит порт локального сервера, чтобы проверка могла обратиться к нему напрямую.
-// Файлы-сигналы во временном каталоге: vot-fake-cloudflared.fail — завершиться с ошибкой при запуске,
-// vot-fake-cloudflared.stop — завершиться во время работы (файл при этом удаляется).
+// Сигнал fail завершает процесс с ошибкой при запуске. Сигнал stop останавливает его во время работы.
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <string>
 #include <thread>
+
+#include "fake_cloudflared.hpp"
 
 int main(int argc, char** argv) {
   namespace fs = std::filesystem;
@@ -16,9 +17,8 @@ int main(int argc, char** argv) {
       const std::string url = argv[i + 1];
       port = url.substr(url.rfind(':') + 1);
     }
-  const fs::path signals = fs::temp_directory_path();
   std::error_code error;
-  if (port.empty() || fs::exists(signals / "vot-fake-cloudflared.fail", error)) {
+  if (port.empty() || fs::exists(vot::testing::signal_file("fail"), error)) {
     std::fprintf(stderr, "ERR failed to request quick Tunnel: error=\"no network\"\n");
     return 1;
   }
@@ -29,12 +29,14 @@ int main(int argc, char** argv) {
   std::this_thread::sleep_for(std::chrono::milliseconds(30));
   std::fprintf(stderr, "INF Registered tunnel connection connIndex=0 protocol=http2\n");
   std::fflush(stderr);
-  const fs::path stop = signals / "vot-fake-cloudflared.stop";
-  for (;;) {
+  const fs::path stop = vot::testing::signal_file("stop");
+  const fs::path directory = stop.parent_path();
+  while (fs::exists(directory, error)) {
     if (fs::exists(stop, error)) {
       fs::remove(stop, error);
       return 0;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
+  return 0;
 }

@@ -11,6 +11,7 @@
 
 #include "../src/network/relay.hpp"
 #include "../src/provider/dubbing.hpp"
+#include "fake_cloudflared.hpp"
 #include "support.hpp"
 
 namespace vot::testing {
@@ -231,8 +232,6 @@ inline fs::path helper(const char* name) {
   if (!fs::exists(file)) throw Skipped("рядом с тестами нет " + to_utf8(file.filename()));
   return file;
 }
-inline fs::path signal_file(const char* kind) { return fs::temp_directory_path() / (std::string("vot-fake-cloudflared.") + kind); }
-
 struct Stage : Fixture {
   FakeVot service;
   FakeAccounts accounts;

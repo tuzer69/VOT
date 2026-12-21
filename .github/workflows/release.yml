@@ -27,6 +27,7 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-python
             unzip
             zip
 
@@ -47,7 +48,7 @@ jobs:
         run: cmake --build build
 
       - name: Проверки
-        run: ./build/vot-tests.exe --bin "$(cygpath -w "$PWD/bin")"
+        run: python -B scripts/run_tests.py --no-build --build-dir build --config Release --bin "$(cygpath -w "$PWD/bin")"
 
       - name: Архив
         run: |

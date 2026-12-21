@@ -24,7 +24,11 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-python
             unzip
+
+      - name: Проверки скрипта запуска тестов
+        run: python -B tests/runner_tests.py -v
 
       - name: FFmpeg и cloudflared закреплённых версий
         run: bash scripts/fetch-tools.sh bin
@@ -36,7 +40,7 @@ jobs:
         run: cmake --build build
 
       - name: Проверки
-        run: ./build/vot-tests.exe --bin "$(cygpath -w "$PWD/bin")"
+        run: python -B scripts/run_tests.py --no-build --build-dir build --config Release --bin "$(cygpath -w "$PWD/bin")"
 
       - uses: actions/upload-artifact@v4
         with:
