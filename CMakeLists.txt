@@ -182,7 +182,17 @@ if(BUILD_TESTING)
 
   # Python нужен для прогона, поэтому сборка остаётся доступной и без него.
   find_package(Python3 3.8 QUIET COMPONENTS Interpreter)
-  if(NOT Python3_Interpreter_FOUND)
+  if(Python3_Interpreter_FOUND)
+    function(vot_check_test_sources)
+      get_target_property(vot_test_sources vot-tests SOURCES)
+      execute_process(COMMAND "${Python3_EXECUTABLE}" -X utf8 -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_test_sources.py"
+        "${CMAKE_CXX_SOURCE_FILE_EXTENSIONS}" ${vot_test_sources}
+        ENCODING UTF-8 COMMAND_ERROR_IS_FATAL ANY)
+    endfunction()
+    # Учитываем и источники, добавленные к цели после её объявления.
+    cmake_language(DEFER CALL vot_check_test_sources)
+  else()
     set(Python3_EXECUTABLE python)
   endif()
   add_test(NAME vot-tests COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/scripts/run_tests.py"

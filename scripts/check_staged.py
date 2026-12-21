@@ -168,13 +168,12 @@ def check_catalog(path, lines):
       seen[key] = number
 
 
-def cpp_includes(text):
+def cpp_matches(text, tokens, group):
   # Продолжения строк убираются до разбора. Позиции нужны для исходных номеров строк.
   splices = [match.start() for match in re.finditer(r"\\\n", text)]
   logical_splices = [offset - 2 * index for index, offset in enumerate(splices)]
   logical = text.replace("\\\n", "")
-  line, previous = 1, 0
-  match = CPP_TOKENS.search(logical)
+  match = tokens.search(logical)
   while match is not None:
     end = match.end()
     delimiter = match["raw_delimiter"]
@@ -187,13 +186,19 @@ def cpp_includes(text):
         return
       close += len(closing)
       end = close - 2 * bisect_left(splices, close)
-    elif match["directive"]:
-      start = match.start("directive")
+    elif match[group]:
+      start = match.start(group)
       original = start + 2 * bisect_right(logical_splices, start)
-      line += text.count("\n", previous, original)
-      previous = original
-      yield line, match["quoted"] or match["angled"]
-    match = CPP_TOKENS.search(logical, end)
+      yield match, original
+    match = tokens.search(logical, end)
+
+
+def cpp_includes(text):
+  line, previous = 1, 0
+  for match, offset in cpp_matches(text, CPP_TOKENS, "directive"):
+    line += text.count("\n", previous, offset)
+    previous = offset
+    yield line, match["quoted"] or match["angled"]
 
 
 def check_jobs(path, text):

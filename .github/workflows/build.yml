@@ -34,7 +34,9 @@ jobs:
         run: bash scripts/fetch-tools.sh bin
 
       - name: Настройка
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVOT_REPOSITORY=${{ github.repository }}
+        run: >-
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+          -DCMAKE_REQUIRE_FIND_PACKAGE_Python3=ON -DVOT_REPOSITORY=${{ github.repository }}
 
       - name: Сборка
         run: cmake --build build
