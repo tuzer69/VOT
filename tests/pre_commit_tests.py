@@ -1,4 +1,4 @@
-"""Проверки настоящего pre-commit в изолированных репозиториях без создания коммитов."""
+"""Проверки настоящего pre-commit. Все коммиты создаются только во временных репозиториях."""
 
 import os
 import shutil
@@ -9,6 +9,10 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def source(size):
+  return b"//" + b"x" * (size - 3) + b"\n"
 
 
 class PreCommitTests(unittest.TestCase):
@@ -46,6 +50,88 @@ class PreCommitTests(unittest.TestCase):
     for error in errors:
       self.assertIn(error, output)
     return output
+
+  def commit(self, *, seed=False, check=True):
+    # Начальное состояние с историческими нарушениями создаём до подключения проверок.
+    config = ["-c", "user.name=VOT test", "-c", "user.email=test@example.invalid"]
+    if seed:
+      config.extend(["-c", "core.hooksPath=.empty-hooks"])
+    return self.git(*config, "commit", "-qm", "test", check=check)
+
+  def test_size_boundary_in_real_commits(self):
+    name = "src/desktop/новое окно.cpp"
+    self.stage("src/main.cpp", b"int main() {}\n")
+    self.commit()
+    # 20 000 байт UTF-8, символов заметно меньше.
+    exact = ("// " + "я" * 9998 + "\n").encode()
+    self.assertEqual(len(exact), 20000)
+    self.stage(name, exact)
+    self.commit()
+    previous = self.git("rev-parse", "HEAD").stdout
+    self.stage(name, exact[:-1] + b"!\n")
+    result = self.commit(check=False)
+    output = result.stderr.decode("utf-8", "replace")
+    self.assertNotEqual(result.returncode, 0, output)
+    for part in (name, "20001", "5000,25", "5000 токенов", "src/jobs", "git add", "git hook run pre-commit"):
+      self.assertIn(part, output)
+    self.assertEqual(self.git("rev-parse", "HEAD").stdout, previous)
+
+  def test_size_uses_the_whole_staged_blob_in_both_directions(self):
+    name = "src/jobs/batch.cpp"
+    self.stage(name, source(19998))
+    self.commit()
+    file = self.stage(name, source(20001))
+    file.write_bytes(source(100))
+    self.hook(name, "20001")
+    self.assertEqual(self.git("show", ":" + name).stdout, source(20001))
+    self.assertEqual(file.read_bytes(), source(100))
+    self.stage(name, source(20000))
+    file.write_bytes(source(30000))
+    self.commit()
+    self.assertEqual(self.git("show", "HEAD:" + name).stdout, source(20000))
+    self.assertEqual(file.read_bytes(), source(30000))
+
+  def test_size_leaves_unchanged_files_alone(self):
+    self.stage("src/old.cpp", source(22000))
+    self.commit(seed=True)
+    self.stage("tests/small.cpp", source(200))
+    self.commit()
+    self.git("mv", "src/old.cpp", "src/renamed.cpp")
+    self.hook("src/renamed.cpp", "22000")
+    self.git("rm", "-f", "src/renamed.cpp")
+    self.hook()
+
+  def test_size_excludes_data_and_generated_sources_but_preserves_text_checks(self):
+    attrs = (self.repo / ".gitattributes").read_bytes()
+    self.stage(".gitattributes", attrs + b"src/blob.h -text\nsrc/table.cpp linguist-generated\n").write_bytes(attrs)
+    for name in ("third_party/lib/file.hpp", "tests/fixtures/example.cpp", "tests/data/input.py",
+                 "src/desktop/lang/demo.h", "build-debug/CMakeLists.txt", "cmake-build-release/helper.cpp",
+                 "out/file.cpp", "bin/file.cpp", "dist/file.cpp", "src/generated/table.cpp",
+                 "src/table.generated.hpp", "src/table.cpp", "CMakeFiles/compiler.cpp",
+                 "src/blob.h", "README.md"):
+      self.stage(name, source(21000))
+    self.stage("src/desktop/lang/en.txt", b"key=" + source(21000))
+    self.stage("src/binary.cpp", b"\x00" + source(21000))
+    self.hook()
+    self.stage("src/desktop/lang/en.txt", b"key=a\nkey=" + source(21000))
+    self.hook("A23")
+
+  def test_size_covers_tests_headers_and_scripts(self):
+    files = ("tests/example_tests.cpp", "tests/net_fixture.py", "src/core/api.HPP", "src/i18n/catalog.cpp",
+             "scripts/example.sh", "CMakeLists.txt", "src/provider/new.cc")
+    for name in files:
+      self.stage(name, source(22000))
+    self.hook(*files, "тесты", "объявления", "сценарий", "протокол", "5500 токенов")
+
+  def test_size_rejects_whitespace_only_shrinking_and_numbered_parts(self):
+    self.stage("src/jobs/example.cpp", b"  run();\n" * 2300)
+    self.commit(seed=True)
+    self.stage("src/jobs/example.cpp", b"run();\n" * 2300)
+    self.hook("src/jobs/example.cpp", "пробельные")
+    self.stage("src/jobs/example.cpp", b"run_batch();\n")
+    self.stage("src/jobs/example_part1.cpp", source(11000))
+    self.stage("src/jobs/example_part2.cpp", source(11000))
+    self.hook("example_part1.cpp", "example_part2.cpp", "пронумерованные")
 
   def test_a9_reads_the_index(self):
     name = "src/jobs/batch.cpp"

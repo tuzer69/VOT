@@ -12,7 +12,15 @@ STATE_FILES = {"settings.json", "history.json", "update.json", "yandex-retry.jso
 LANG = PurePosixPath("src/desktop/lang")
 JOBS = ("src", "jobs")
 JOBS_FORBIDDEN_MODULES = {"accounts", "provider", "network", "desktop", "cli"}
-CPP_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp"}
+HEADER_SUFFIXES = {".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp"}
+CPP_SUFFIXES = HEADER_SUFFIXES | {".c", ".cc", ".cpp", ".cxx"}
+SCRIPT_SUFFIXES = {".py", ".sh", ".bash", ".ps1", ".psm1", ".cmd", ".bat", ".cmake"}
+SOURCE_SUFFIXES = CPP_SUFFIXES | SCRIPT_SUFFIXES | {".rc", ".tpp", ".tcc", ".ixx", ".cppm"}
+MAX_TOKENS = 5000
+BYTES_PER_TOKEN = 4
+MAX_BYTES = MAX_TOKENS * BYTES_PER_TOKEN
+NUMBERED_PART = re.compile(r"((?:.*[._-])?part)[._-]?\d+", re.IGNORECASE)
+
 CPP_BLOCK_COMMENT = r"/\*(?:[^*]|\*(?!/))*\*/"
 CPP_SPACE = rf"(?:[ \t\f\v]|{CPP_BLOCK_COMMENT})*"
 # Идём по исходнику слева направо, чтобы комментарии и литералы скрывали похожие на директивы строки.
@@ -37,8 +45,9 @@ def staged_files():
   raw = git("diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "--diff-filter=AMT", "-z")
   fields = iter(raw.split(b"\0")[:-1])
   for header, name in zip(fields, fields):
-    _, mode, _, oid, _ = header.split()
-    yield name, mode, oid
+    old_mode, mode, old_oid, oid, _ = header.split()
+    previous = old_oid if old_mode.startswith(b":100") and old_oid != oid else None
+    yield name, mode, oid, previous
 
 
 def forbidden(path):
@@ -47,31 +56,102 @@ def forbidden(path):
           or parts[-1].endswith((".account", ".dpapi", ".secret")))
 
 
+def is_source(path):
+  parts = path.parts
+  if parts[0] in {"third_party", "licenses", "vendor", "bin", "out", "dist"}:
+    return False
+  if len(parts) > 1 and parts[0].startswith(("build", "cmake-build-")):
+    return False
+  if LANG in path.parents:
+    return False
+  if parts[0] == "tests" and len(parts) > 2 and parts[1] in {"fixtures", "data", "testdata", "test_data"}:
+    return False
+  if {"CMakeFiles", "_deps", "generated"}.intersection(parts[:-1]):
+    return False
+  if path.stem.lower().endswith((".generated", ".gen")):
+    return False
+  hook = parts[0] == ".githooks" and not path.suffix
+  return hook or path.name == "CMakeLists.txt" or path.suffix.lower() in SOURCE_SUFFIXES
+
+
+def read_blob(batch, path, oid):
+  batch.stdin.write(oid + b"\n")
+  batch.stdin.flush()
+  header = batch.stdout.readline().split()
+  if len(header) != 3 or header[:2] != [oid, b"blob"]:
+    raise ValueError(f"{path}: не удалось прочитать объект Git. Проверьте индекс.")
+  data = batch.stdout.read(int(header[2]))
+  if batch.stdout.read(1) != b"\n":
+    raise ValueError(f"{path}: неполный ответ Git. Проверьте индекс.")
+  return data
+
+
 def staged_blobs(files):
   if not files:
     return
-  # Учитываем бинарные файлы по версии .gitattributes в индексе.
+  # Git возвращает по тройке (путь, атрибут, значение) на каждый запрошенный атрибут.
   paths = b"".join(name + b"\0" for name in files)
-  attrs = git("check-attr", "--cached", "--stdin", "-z", "text", data=paths)
+  attrs = git("check-attr", "--cached", "--stdin", "-z", "text", "linguist-generated", data=paths)
   fields = iter(attrs.split(b"\0")[:-1])
+  attributes = {(name, key): value for name, key, value in zip(fields, fields, fields)}
   # Один процесс на все файлы. Имена с пробелами и переводами строк не попадают в протокол.
   with subprocess.Popen(["git", "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as batch:
-    for name, _, attr in zip(fields, fields, fields):
-      path, oid = files[name]
+    for name, (path, oid, previous) in files.items():
+      attr = attributes[name, b"text"]
+      generated = attributes[name, b"linguist-generated"]
       if attr == b"unset" and path.parent != LANG:
         continue
-      batch.stdin.write(oid + b"\n")
-      batch.stdin.flush()
-      header = batch.stdout.readline().split()
-      if len(header) != 3 or header[:2] != [oid, b"blob"]:
-        raise ValueError(f"{path}: не удалось прочитать объект индекса. Повторите git add.")
-      data = batch.stdout.read(int(header[2]))
-      if batch.stdout.read(1) != b"\n":
-        raise ValueError(f"{path}: неполный ответ Git. Проверьте индекс.")
-      yield path, data, attr
+      data = read_blob(batch, path, oid)
+      source = generated not in (b"set", b"true") and is_source(path) and b"\0" not in data[:8000]
+      # HEAD нужен только для сравнения при возможном уплотнении. Размер берём из индекса.
+      old = read_blob(batch, path, previous) if source and previous and len(data) <= MAX_BYTES else None
+      yield path, data, attr, source, old
     batch.stdin.close()
     if batch.wait():
       raise ValueError("git cat-file завершился с ошибкой. Проверьте индекс.")
+
+
+def split_hint(path):
+  if path.parts[0] == "tests":
+    return ("Разделите тесты по проверяемому поведению, общую подготовку вынесите в помощники. "
+            "Новые файлы C++ добавьте в цель vot-tests в CMakeLists.txt.")
+  if path.suffix.lower() in HEADER_SUFFIXES:
+    return "Оставьте публичные объявления и необходимые шаблоны. Реализацию вынесите в .cpp своего модуля."
+  if path.name == "CMakeLists.txt" or path.suffix.lower() == ".cmake":
+    return "Вынесите настройку отдельных целей или зависимостей в подключаемые модули CMake."
+  if path.suffix.lower() in SCRIPT_SUFFIXES or path.parts[0] == ".githooks":
+    return "Сохраните сценарий запуска коротким. Выделите самостоятельные проверки или работу с Git в модули."
+  if path.parts[:2] in {("src", "desktop"), ("src", "cli")}:
+    return "Отделите отображение и ввод от команд партии. Логику партии оставьте в src/jobs."
+  if path.parts[:2] == JOBS:
+    return "Отделите управление партией от настроек и журнала. Сервисы подключайте через контракты src/jobs."
+  if path.parts[:2] == ("src", "accounts"):
+    return "Разделите вход, продление доступа и хранение аккаунтов. Сохраните интерфейс Accounts."
+  if path.parts[:2] == ("src", "provider"):
+    return "Разделите протокол сервиса, загрузку движка и получение озвучки. Сохраните C ABI движка."
+  if path.parts[:2] == ("src", "core") and path.name.startswith("platform_"):
+    return "Разделите системные операции по назначению, сохранив единый интерфейс src/core/platform.hpp."
+  return "Выделите самостоятельную операцию в своём модуле. Подключите новые .cpp к соответствующей цели CMake."
+
+
+def size_issue(path, size, reason):
+  tokens = f"{size / BYTES_PER_TOKEN:.2f}".rstrip("0").rstrip(".").replace(".", ",")
+  return (f"{path}: {reason} — {size} байт (оценка {tokens} токенов), лимит {MAX_TOKENS} токенов "
+          f"({MAX_BYTES} байт).\n  {split_hint(path)}\n"
+          "  Сохраните читаемость. Не уплотняйте код и не делите его на произвольные части.\n"
+          "  Добавьте исправления через git add (для части изменений — git add -p) и повторите git hook run pre-commit.")
+
+
+def check_size(path, data, old, parts):
+  size = len(data)
+  if size > MAX_BYTES:
+    yield size_issue(path, size, "файл в индексе превышает лимит")
+  elif old and len(old) > MAX_BYTES and old.translate(None, b" \t\r\n\v\f") == data.translate(None, b" \t\r\n\v\f"):
+    yield size_issue(path, size, "в большом файле изменены только пробельные символы, размер в индексе")
+  match = NUMBERED_PART.fullmatch(path.stem)
+  if match:
+    key = (path.parent, match[1].lower(), path.suffix.lower())
+    parts.setdefault(key, []).append((path, size))
 
 
 def check_catalog(path, lines):
@@ -163,14 +243,22 @@ def check_text(path, data, attr):
 
 def problems():
   files = {}
-  for name, mode, oid in staged_files():
+  for name, mode, oid, previous in staged_files():
     path = PurePosixPath(name.decode("utf-8", "backslashreplace"))
     if forbidden(path):
       yield f"A16 {path}: файл состояния или учётных данных. Уберите его из индекса командой git rm --cached -- <путь>."
     elif mode.startswith(b"100") and path.parts[0] not in ("third_party", "licenses"):
-      files[name] = path, oid
-  for path, data, attr in staged_blobs(files):
+      files[name] = path, oid, previous
+  parts = {}
+  for path, data, attr, source, old in staged_blobs(files):
+    if source:
+      yield from check_size(path, data, old, parts)
     yield from check_text(path, data, attr)
+  for group in parts.values():
+    total = sum(size for _, size in group)
+    if len(group) > 1 and total > MAX_BYTES:
+      names = ", ".join(str(path) for path, _ in group)
+      yield size_issue(group[0][0], total, f"пронумерованные части ({names}) в сумме")
 
 
 def main():
