@@ -21,6 +21,7 @@ import threading
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = [sys.executable, "-I", "-X", "utf8", "-u", str(ROOT / "tests" / "net_fixture.py")]
 NETWORK_TEST = "network_transport_reaches_servers_directly_and_through_socks5"
+SYMLINK_TEST = "output_reached_through_a_link_to_the_sources_is_rejected"
 RUN_DIRECTORY = "VOT_TEST_RUN_DIR"
 STATUSES = {"passed", "failed", "skipped"}
 ADDRESSES = {
@@ -144,7 +145,7 @@ def registered_tests(command, env, selection):
   return set(names)
 
 
-def validate_results(expected, counts, verdicts):
+def validate_results(expected, counts, verdicts, *, require_symlink_test):
   missing = expected - verdicts.keys()
   unexpected = verdicts.keys() - expected
   if missing or unexpected:
@@ -160,7 +161,7 @@ def validate_results(expected, counts, verdicts):
   if totals["failed"]:
     return 1
   # Допустимы только пропуски из-за особенностей платформы.
-  optional = {"output_reached_through_a_link_to_the_sources_is_rejected"}
+  optional = set() if require_symlink_test else {SYMLINK_TEST}
   if os.name != "nt":
     optional.add("missing_ffmpeg_is_named_before_any_file_is_touched")
   skipped_required = {name for name, result in verdicts.items() if result == "skipped"} - optional
@@ -171,19 +172,23 @@ def validate_results(expected, counts, verdicts):
   return 0
 
 
-def run(command, name_filter, timeout):
+def run(command, name_filter, timeout, *, require_symlink_test=False):
   run_variables = {*ADDRESSES, RUN_DIRECTORY}
   env = {key: value for key, value in os.environ.items() if key not in run_variables}
   selection = ["--filter", name_filter] if name_filter else []
   expected = registered_tests(command, env, selection)
   if not selection and NETWORK_TEST not in expected:
     raise RunError(f"В реестре vot-tests отсутствует обязательный сетевой тест {NETWORK_TEST}")
+  if require_symlink_test and SYMLINK_TEST not in expected:
+    raise RunError(f"В реестре vot-tests отсутствует обязательный тест символьной ссылки {SYMLINK_TEST}")
   command = [*command, *selection]
   if NETWORK_TEST in expected:
     code, counts, verdicts = run_with_network(command, env, timeout)
   else:
     code, counts, verdicts = run_binary(command, env)
-  return code if code else validate_results(expected, counts, verdicts)
+  if code:
+    return code
+  return validate_results(expected, counts, verdicts, require_symlink_test=require_symlink_test)
 
 
 def build_tests(build_dir, config):
@@ -228,6 +233,7 @@ def main(argv=None):
   parser.add_argument("--no-build", action="store_true", help="запустить vot-tests из готовой сборки")
   parser.add_argument("--bin", type=Path, help="каталог с ffmpeg и ffprobe")
   parser.add_argument("--startup-timeout", type=float, default=10, help="ожидание серверов в секундах (10)")
+  parser.add_argument("--require-symlink-test", action="store_true", help="требовать прохождения теста символьной ссылки")
   args = parser.parse_args(argv)
   if not 0 < args.startup_timeout <= threading.TIMEOUT_MAX:
     parser.error(f"--startup-timeout должен быть больше 0 и не больше {threading.TIMEOUT_MAX} с")
@@ -242,7 +248,7 @@ def main(argv=None):
     if tools is not None:
       command.extend(["--bin", str(tools.resolve())])
     print(f"Запуск {exe}", flush=True)
-    return run(command, args.filter, args.startup_timeout)
+    return run(command, args.filter, args.startup_timeout, require_symlink_test=args.require_symlink_test)
   except subprocess.CalledProcessError as error:
     print(f"{Path(error.cmd[0]).name} завершился с кодом {error.returncode}", file=sys.stderr)
     return error.returncode

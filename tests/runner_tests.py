@@ -46,7 +46,7 @@ class RunTests(unittest.TestCase):
       process.wait()
     self.assertFalse(running, f"Остались процессы {[p.pid for p in running]}")
 
-  def execute(self, program, name_filter="", timeout=10, *, registered=(NETWORK,)):
+  def execute(self, program, name_filter="", timeout=10, *, registered=(NETWORK,), require_symlink_test=False):
     program = f"""
 import json, sys
 from pathlib import Path
@@ -68,7 +68,8 @@ else:
     data = {{'counts': counts, 'results': [{{'name': name, 'status': status}} for name, status in results]}}
     report_path.write_text(json.dumps(data), encoding='utf-8')
 """ + indent(program, "  ")
-    return run_tests.run([sys.executable, "-I", "-X", "utf8", "-c", program], name_filter, timeout)
+    return run_tests.run([sys.executable, "-I", "-X", "utf8", "-c", program], name_filter, timeout,
+                         require_symlink_test=require_symlink_test)
 
   def read_output(self):
     self.output.seek(0)
@@ -93,7 +94,7 @@ else:
           code = run_tests.main(["--build-dir", str(build), "--config", "Debug", "--bin", tools,
                                  "--startup-timeout", "2.5", "proxy"])
       self.assertEqual(code, 0)
-      run.assert_called_once_with([str(exe), "--bin", tools], "proxy", 2.5)
+      run.assert_called_once_with([str(exe), "--bin", tools], "proxy", 2.5, require_symlink_test=False)
       self.assertEqual(commands.call_count, 2)
       self.assertEqual(commands.call_args_list[1].args[0],
                        ["cmake", "--build", str(build), "--config", "Debug", "--target", "vot-tests"])
@@ -106,8 +107,9 @@ else:
       self.write_location(build, exe)
       with patch.object(subprocess, "run", side_effect=AssertionError("Запущена сборка или CTest")):
         with patch.object(run_tests, "run", return_value=0) as run, contextlib.redirect_stdout(io.StringIO()):
-          self.assertEqual(run_tests.main(["--no-build", "--build-dir", str(build), "--bin", directory, "proxy"]), 0)
-      run.assert_called_once_with([str(exe), "--bin", str(build)], "proxy", 10)
+          args = ["--no-build", "--build-dir", str(build), "--bin", directory, "--require-symlink-test", "proxy"]
+          self.assertEqual(run_tests.main(args), 0)
+      run.assert_called_once_with([str(exe), "--bin", str(build)], "proxy", 10, require_symlink_test=True)
 
   def test_build_failure_is_returned_before_running_an_existing_binary(self):
     with tempfile.TemporaryDirectory() as directory:
@@ -223,6 +225,17 @@ write_report([('another', 'passed')])
     program = f"write_report([({SYMLINK!r}, 'skipped')])"
     with self.assertRaisesRegex(run_tests.RunError, "Не выполнено ни одного"):
       self.execute(program, "link_to_the_sources", registered=(SYMLINK,))
+
+  def test_run_requires_registered_symlink_test_before_running_tests(self):
+    program = f"write_report([({NETWORK!r}, 'passed')])"
+    with self.assertRaisesRegex(run_tests.RunError, f"отсутствует обязательный тест символьной ссылки {SYMLINK}"):
+      self.execute(program, require_symlink_test=True)
+    self.assertEqual(len(self.processes), 1)
+
+  def test_run_rejects_skipped_symlink_when_required(self):
+    program = f"write_report([({NETWORK!r}, 'passed'), ({SYMLINK!r}, 'skipped')])"
+    with self.assertRaisesRegex(run_tests.RunError, f"Пропущены обязательные тесты: {SYMLINK}"):
+      self.execute(program, registered=(NETWORK, SYMLINK), require_symlink_test=True)
 
   def test_network_skip_fails_even_with_other_passes(self):
     program = f"write_report([('another', 'passed'), ({NETWORK!r}, 'skipped')])"

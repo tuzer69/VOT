@@ -1,4 +1,4 @@
-# Сборка и проверки на каждое изменение. Компилятор — MinGW-w64 из MSYS2; FFmpeg для проверок — тот же, что идёт в релиз.
+# Сборка и проверки на каждое изменение. На Windows — MinGW-w64 из MSYS2 и FFmpeg той же версии, что в релизе.
 name: build
 
 on:
@@ -52,3 +52,27 @@ jobs:
             build/vot-cli.exe
             build/vot-engine.dll
           if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Проверки скрипта запуска тестов
+        run: python3 -B tests/runner_tests.py -v
+
+      - name: FFmpeg и FFprobe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Настройка
+        run: >-
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DBUILD_TESTING=ON -DVOT_REPOSITORY="$GITHUB_REPOSITORY"
+
+      - name: Сборка переносимых целей
+        run: cmake --build build --target vot-tests
+
+      - name: Проверки
+        run: python3 -B scripts/run_tests.py --no-build --build-dir build --config Release --require-symlink-test
