@@ -2,6 +2,8 @@
 
 #include <algorithm>
 
+#include "source_videos.hpp"
+
 namespace vot::jobs {
 
 namespace {
@@ -14,21 +16,6 @@ std::string describe(const std::exception& failure) {
     return text + ".";
   }
   return mask_secrets(failure.what());
-}
-
-// Видео в дереве каталогов в порядке путей. Каталоги из excluded не просматриваются;
-// ссылки и junction не раскрываются.
-void find_videos(const fs::path& directory, const std::set<std::string>& excluded, CancelToken& cancel,
-                 std::vector<fs::path>& found) {
-  cancel.check();
-  for (const fs::directory_entry& entry : fs::directory_iterator(directory)) {
-    const fs::file_status status = entry.symlink_status();
-    if (fs::is_directory(status)) {
-      if (!excluded.count(path_key(entry.path()))) find_videos(entry.path(), excluded, cancel, found);
-    } else if (fs::is_regular_file(status) && results::is_video_file(entry.path())) {
-      found.push_back(entry.path());
-    }
-  }
 }
 
 }  // namespace
@@ -205,15 +192,14 @@ void Batch::prepare() {
       throw Error("Не найден " + to_utf8(tool) + ". FFmpeg и FFprobe должны лежать в папке bin рядом с приложением.");
   const fs::path input = fs::absolute(request_.input);
   if (!fs::exists(input)) throw Error("Источник не найден: " + to_utf8(input) + ".");
-  const fs::path selected = platform::physical_path(input);
-  const bool folder = fs::is_directory(selected);
-  const fs::path root = folder ? selected : selected.parent_path();
+  const VideoSource source(platform::physical_path(input));
+  const fs::path root = source.root();
   const fs::path output =
       platform::physical_path(request_.output ? fs::absolute(*request_.output) : root / results::default_output_name());
   const fs::path app_home = platform::physical_path(layout_.home);
 
-  std::set<std::string> excluded = results::previous_destinations(layout_);
-  for (const std::string& previous : excluded)
+  auto previous_outputs = results::previous_destinations(layout_);
+  for (const std::string& previous : previous_outputs)
     if (is_inside(from_utf8(previous), root)) throw Error("Выбрана папка готовых переводов.");
   reserved_ = {app_home / "state", app_home / "bin"};
   const bool reserved = std::any_of(reserved_.begin(), reserved_.end(),
@@ -225,17 +211,7 @@ void Batch::prepare() {
   lock_ = platform::lock_output(results::folder_key(output));
   if (!lock_) throw Error("Эта папка уже обрабатывается.");
 
-  for (const fs::path& directory : {app_home, output}) excluded.insert(path_key(directory));
-  excluded.insert(path_key(root / results::default_output_name()));
-  if (folder) {
-    find_videos(root, excluded, cancel_, sources_);
-    std::sort(sources_.begin(), sources_.end(),
-              [](const fs::path& a, const fs::path& b) { return a.native() < b.native(); });
-    if (request_.limit && sources_.size() > *request_.limit) sources_.resize(size_t(*request_.limit));
-  } else {
-    sources_ = {selected};
-  }
-  if (sources_.empty()) throw Error("Видеофайлы не найдены.");
+  sources_ = source.select(app_home, output, std::move(previous_outputs), request_.limit, cancel_);
 
   fs::create_directories(output);
   staging_ = std::make_unique<results::Staging>(layout_, output);
@@ -245,13 +221,13 @@ void Batch::prepare() {
   plan_.output = output;
   plan_.voice = request_.voice;
   plan_.jobs = request_.jobs;
-  for (const fs::path& source : sources_) plan_.files.push_back(to_utf8(source.lexically_relative(root)));
+  for (const fs::path& video : sources_) plan_.files.push_back(to_utf8(video.lexically_relative(root)));
 
   const fs::path from_app = output.lexically_relative(app_home);
   report_ = std::make_unique<results::Report>(
       layout_, Json{{"format", 2},
                     {"started", iso_now()},
-                    {"input", to_utf8(selected)},
+                    {"input", to_utf8(source.path())},
                     {"inputRoot", to_utf8(root)},
                     {"output", to_utf8(output)},
                     {"outputFromApp", to_utf8(from_app.empty() ? output : from_app)},

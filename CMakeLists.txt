@@ -20,6 +20,7 @@ add_library(vot_core STATIC
   src/media/media.cpp
   src/results/results.cpp
   src/jobs/batch.cpp
+  src/jobs/source_videos.cpp
   src/jobs/journal.cpp
   src/jobs/settings.cpp)
 find_package(Threads REQUIRED)
@@ -153,7 +154,7 @@ include(CTest)
 if(BUILD_TESTING)
   add_executable(vot-tests tests/tests.cpp tests/accounts_tests.cpp tests/provider_tests.cpp
     tests/dubbing_tests.cpp tests/stage4_tests.cpp tests/target_tests.cpp tests/i18n_tests.cpp
-    tests/auto_tests.cpp tests/updates_tests.cpp)
+    tests/auto_tests.cpp tests/updates_tests.cpp tests/source_videos_tests.cpp)
   target_link_libraries(vot-tests PRIVATE vot_updates vot_i18n)
   target_compile_definitions(vot-tests PRIVATE VOT_LANGUAGES="${CMAKE_SOURCE_DIR}/src/desktop/lang")
   # Подмена cloudflared для проверок публикации звука без выхода в сеть.
