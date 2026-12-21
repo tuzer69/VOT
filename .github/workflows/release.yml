@@ -12,6 +12,7 @@ permissions:
 
 jobs:
   windows:
+    name: windows-release
     runs-on: windows-latest
     defaults:
       run:

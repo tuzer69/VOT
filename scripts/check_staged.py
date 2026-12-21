@@ -168,13 +168,18 @@ def check_catalog(path, lines):
       seen[key] = number
 
 
-def cpp_matches(text, tokens, group):
+def cpp_matches(text, tokens, group, *, directive_group=None):
   # Продолжения строк убираются до разбора. Позиции нужны для исходных номеров строк.
   splices = [match.start() for match in re.finditer(r"\\\n", text)]
   logical_splices = [offset - 2 * index for index, offset in enumerate(splices)]
   logical = text.replace("\\\n", "")
+  end = 0
+  in_directive = False
   match = tokens.search(logical)
   while match is not None:
+    # Перевод строки завершает директиву только вне комментариев и литералов.
+    if in_directive and "\n" in logical[end:match.start()]:
+      in_directive = False
     end = match.end()
     delimiter = match["raw_delimiter"]
     if delimiter is not None:
@@ -186,7 +191,9 @@ def cpp_matches(text, tokens, group):
         return
       close += len(closing)
       end = close - 2 * bisect_left(splices, close)
-    elif match[group]:
+    elif directive_group is not None and match[directive_group]:
+      in_directive = True
+    elif not in_directive and match[group]:
       start = match.start(group)
       original = start + 2 * bisect_right(logical_splices, start)
       yield match, original
