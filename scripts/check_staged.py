@@ -12,10 +12,10 @@ STATE_FILES = {"settings.json", "history.json", "update.json", "yandex-retry.jso
 LANG = PurePosixPath("src/desktop/lang")
 JOBS = ("src", "jobs")
 JOBS_FORBIDDEN_MODULES = {"accounts", "provider", "network", "desktop", "cli"}
-HEADER_SUFFIXES = {".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp"}
-CPP_SUFFIXES = HEADER_SUFFIXES | {".c", ".cc", ".cpp", ".cxx"}
+HEADER_SUFFIXES = {".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp", ".tpp", ".tcc"}
+CPP_SUFFIXES = HEADER_SUFFIXES | {".c", ".cc", ".cpp", ".cxx", ".ixx", ".cppm"}
 SCRIPT_SUFFIXES = {".py", ".sh", ".bash", ".ps1", ".psm1", ".cmd", ".bat", ".cmake"}
-SOURCE_SUFFIXES = CPP_SUFFIXES | SCRIPT_SUFFIXES | {".rc", ".tpp", ".tcc", ".ixx", ".cppm"}
+SOURCE_SUFFIXES = CPP_SUFFIXES | SCRIPT_SUFFIXES | {".rc"}
 MAX_TOKENS = 5000
 BYTES_PER_TOKEN = 4
 MAX_BYTES = MAX_TOKENS * BYTES_PER_TOKEN
@@ -23,15 +23,18 @@ NUMBERED_PART = re.compile(r"((?:.*[._-])?part)[._-]?\d+", re.IGNORECASE)
 
 CPP_BLOCK_COMMENT = r"/\*(?:[^*]|\*(?!/))*\*/"
 CPP_SPACE = rf"(?:[ \t\f\v]|{CPP_BLOCK_COMMENT})*"
+# Апострофы в числах служат разделителями разрядов.
+CPP_LITERAL = (
+  r"(?:[0-9]|\.[0-9])(?:[\w.]|'(?=\w))*"
+  r"""|"(?:\\[^\n]|[^"\\\n])*"|'(?:\\[^\n]|[^'\\\n])+'"""
+)
 # Идём по исходнику слева направо, чтобы комментарии и литералы скрывали похожие на директивы строки.
 CPP_TOKENS = re.compile(
   rf"^{CPP_SPACE}(?P<directive>#|%:){CPP_SPACE}include{CPP_SPACE}"
   r'(?:"(?P<quoted>[^"\n]+)"|<(?P<angled>[^>\n]+)>)'
   rf"|//[^\n]*|{CPP_BLOCK_COMMENT}|/\*[\s\S]*\Z"
   r'|(?<!\w)(?:u8|u|U|L)?R"(?P<raw_delimiter>[^()\s\\]{0,16})\('
-  # Апострофы в числах служат разделителями разрядов.
-  r"|(?:[0-9]|\.[0-9])(?:[\w.]|'(?=\w))*"
-  r"""|"(?:\\[^\n]|[^"\\\n])*"|'(?:\\[^\n]|[^'\\\n])+'""",
+  rf"|{CPP_LITERAL}",
   re.MULTILINE,
 )
 
@@ -122,9 +125,9 @@ def split_hint(path):
   if path.suffix.lower() in SCRIPT_SUFFIXES or path.parts[0] == ".githooks":
     return "Сохраните сценарий запуска коротким. Выделите самостоятельные проверки или работу с Git в модули."
   if path.parts[:2] in {("src", "desktop"), ("src", "cli")}:
-    return "Отделите отображение и ввод от команд партии. Логику партии оставьте в src/jobs."
+    return "Отделите отображение и ввод от команд задания. Логику задания оставьте в src/jobs."
   if path.parts[:2] == JOBS:
-    return "Отделите управление партией от настроек и журнала. Сервисы подключайте через контракты src/jobs."
+    return "Отделите управление заданием от настроек и журнала. Сервисы подключайте через контракты src/jobs."
   if path.parts[:2] == ("src", "accounts"):
     return "Разделите вход, продление доступа и хранение аккаунтов. Сохраните интерфейс Accounts."
   if path.parts[:2] == ("src", "provider"):
@@ -216,7 +219,7 @@ def check_jobs(path, text):
       parts = posixpath.normpath(posixpath.join(root, include)).split("/", 2)
       if len(parts) == 3 and parts[0] == "src" and parts[1] in JOBS_FORBIDDEN_MODULES:
         yield (f"A9 {path}:{line}: src/jobs не может подключать src/{parts[1]} через #include ({header}). "
-               "Используйте контракт партии (AccountGateway, DubProvider или BatchObserver), "
+               "Используйте контракты задания (AccountGateway, DubProvider или BatchObserver), "
                "а реализацию подключите в вызывающем коде.")
         break
 

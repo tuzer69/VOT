@@ -39,6 +39,9 @@ jobs:
           echo "тег: $tag, версия проекта: $version"
           test "$tag" = "$version"
 
+      - name: Заголовок движка в C11 и C++20
+        run: python -X utf8 -B scripts/check_engine_header.py
+
       - name: FFmpeg и cloudflared закреплённых версий
         run: bash scripts/fetch-tools.sh bin
 
