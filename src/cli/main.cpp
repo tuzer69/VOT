@@ -3,7 +3,6 @@
 #include <chrono>
 #include <csignal>
 #include <cstdio>
-#include <cstdlib>
 #include <iostream>
 #include <map>
 #include <set>
@@ -14,6 +13,7 @@
 #include "../jobs/batch.hpp"
 #include "../jobs/settings.hpp"
 #include "../provider/dubbing.hpp"
+#include "options.hpp"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -25,15 +25,6 @@
 using namespace vot;
 
 namespace {
-
-const char kUsage[] =
-    "VOT  |  vot-cli \"папка или видео\" [--output \"папка результата\"] [--voice standard] [--limit 5] "
-    "[--jobs 4] [--lang auto] [--to ru] [--proxy URL] [--account ID]\n"
-    "По умолчанию: Live Voice, перевод на русский и прямое соединение. Короткая форма --output: -o. "
-    "Языки перевода --to: ru, en, kk.\n"
-    "Аккаунты Яндекса:  vot-cli login [--account ID] [--proxy URL]  |  login --check  |  accounts  |  "
-    "logout ID  |  oauth-client [--clear]\n"
-    "Коды возврата: 0 — готово, 1 — ошибка или нужен вход, 2 — неверный вызов, 130 — остановлено.";
 
 std::mutex print_mutex;
 void print(FILE* stream, const std::string& line) {
@@ -88,55 +79,8 @@ BOOL WINAPI on_console_event(DWORD) {
 void on_signal(int) { interrupted = true; }
 #endif
 
-struct Options {
-  std::vector<std::string> positionals;
-  std::map<std::string, std::string> values;
-  bool help = false;
-};
-
-Options parse(const std::vector<std::string>& args) {
-  static const std::set<std::string> known{"proxy", "jobs", "lang", "voice", "limit", "output", "account", "to"};
-  Options options;
-  for (size_t i = 0; i < args.size(); i++) {
-    const std::string& arg = args[i];
-    if (arg == "--help") {
-      options.help = true;
-    } else if (arg == "-o" || arg.rfind("--", 0) == 0) {
-      std::string name = arg == "-o" ? "output" : arg.substr(2), value;
-      const size_t equals = name.find('=');
-      const bool inline_value = arg != "-o" && equals != std::string::npos;
-      if (inline_value) {
-        value = name.substr(equals + 1);
-        name.resize(equals);
-      }
-      if (!known.count(name)) throw Error("Неизвестный параметр " + arg + ".");
-      if (!inline_value) {
-        if (i + 1 >= args.size()) throw Error("Параметру " + arg + " нужно значение.");
-        value = args[++i];
-      }
-      options.values[name] = value;
-    } else {
-      options.positionals.push_back(arg);
-    }
-  }
-  return options;
-}
-
-uint64_t positive_integer(const std::string& text, const char* message) {
-  if (text.empty() || text.size() > 15 || text.find_first_not_of("0123456789") != std::string::npos) throw Error(message);
-  const uint64_t value = std::strtoull(text.c_str(), nullptr, 10);
-  if (!value) throw Error(message);
-  return value;
-}
-
 // Каталог записей аккаунтов и маршрут служебных запросов для команд входа.
 fs::path accounts_directory(const results::Layout& layout) { return layout.state() / "accounts"; }
-
-std::string resolve_proxy(const std::string* option) {
-  if (!option) return {};
-  if (option->find_first_not_of(" \t") == std::string::npos) throw Error("Укажите адрес SOCKS5 после --proxy.");
-  return network::normalize_proxy(*option);
-}
 
 std::string read_line(const std::string& prompt) {
   {
@@ -179,7 +123,7 @@ int run_accounts(const std::vector<std::string>& args) {
   }
   const results::Layout layout = results::Layout::discover();
   const auto proxy_option = values.find("proxy");
-  const std::string proxy = resolve_proxy(proxy_option == values.end() ? nullptr : &proxy_option->second);
+  const std::string proxy = cli::resolve_proxy(proxy_option == values.end() ? nullptr : &proxy_option->second);
   const auto transport = network::make_transport(proxy);
   const accounts::SystemClock clock;
   accounts::Accounts store(accounts_directory(layout), *transport, clock);
@@ -218,7 +162,8 @@ int run_accounts(const std::vector<std::string>& args) {
   if (check) {
     print(stdout, "Служебные запросы: " + route + ".");
     // Как и прежний клиент, сначала проверяем временный токен запуска, если он задан.
-    if (const char* temporary = std::getenv("VOT_YANDEX_TOKEN"); temporary && *temporary && !values.count("account")) {
+    if (const std::string temporary = platform::environment("VOT_YANDEX_TOKEN");
+        !temporary.empty() && !values.count("account")) {
       network::Request request;
       request.url = "https://login.yandex.ru/info?format=json";
       request.headers = {{"Authorization", std::string("OAuth ") + temporary}};
@@ -293,46 +238,20 @@ std::string megabytes(uint64_t bytes) {
 int run(const std::vector<std::string>& args) {
   static const std::set<std::string> account_commands{"login", "accounts", "logout", "oauth-client"};
   if (!args.empty() && account_commands.count(args[0])) return run_accounts(args);
-  const Options options = parse(args);
+  const cli::Options options = cli::parse(args);
   if (options.help || options.positionals.size() != 1) {
-    print(stdout, kUsage);
+    print(stdout, cli::kUsage);
     return options.help ? 0 : 2;
   }
-  const auto value = [&](const char* name) -> const std::string* {
-    const auto it = options.values.find(name);
-    return it == options.values.end() ? nullptr : &it->second;
-  };
-  jobs::BatchRequest request;
-  request.input = fs::absolute(from_utf8(options.positionals[0]));
-  if (const auto* voice = value("voice")) {
-    const auto parsed = results::parse_voice(*voice);
-    if (!parsed) throw Error("Выберите --voice live или --voice standard.");
-    request.voice = *parsed;
-  }
-  if (const auto* limit = value("limit"))
-    request.limit = positive_integer(*limit, "--limit должен быть положительным целым числом.");
-  if (const auto* count = value("jobs")) {
-    const uint64_t parsed = positive_integer(*count, "--jobs должен быть целым числом от 1 до 12.");
-    if (parsed > 12) throw Error("--jobs должен быть целым числом от 1 до 12.");
-    request.jobs = int(parsed);
-  }
-  if (const auto* lang = value("lang")) request.language = *lang;
-  if (const auto* target = value("to")) request.target = *target;
-  if (const auto* output = value("output")) {
-    if (output->find_first_not_of(" \t") == std::string::npos) throw Error("Укажите путь в --output.");
-    request.output = fs::absolute(from_utf8(*output));
-  }
-  if (const auto* proxy = value("proxy"))
-    if (proxy->find_first_not_of(" \t") == std::string::npos) throw Error("Укажите адрес SOCKS5 после --proxy.");
-  jobs::validate(request);
+  jobs::BatchRequest request = options.request();
 
   const results::Layout layout = results::Layout::discover();
   const jobs::Settings settings = jobs::Settings::load(layout);
   jobs::Journal journal(settings.journal_directory(layout));
   journal.set_enabled(settings.journal);
 
-  // Маршрут служебных запросов и аккаунт партии.
-  const std::string proxy = resolve_proxy(value("proxy"));
+  // Маршрут служебных запросов и аккаунт задания.
+  const std::string proxy = cli::resolve_proxy(options.value("proxy"));
   const auto transport = network::make_transport(proxy);
   const accounts::SystemClock clock;
   accounts::Accounts store(accounts_directory(layout), *transport, clock);
@@ -347,12 +266,11 @@ int run(const std::vector<std::string>& args) {
   });
   std::unique_ptr<TemporaryToken> temporary;
   jobs::AccountGateway* gateway = &saved_accounts;
-  const char* environment_token = std::getenv("VOT_YANDEX_TOKEN");
-  if (const auto* account = value("account")) {
+  if (const auto* account = options.value("account")) {
     if (!store.find(*account)) throw Error("Аккаунт " + *account + " не найден. Список: vot-cli accounts");
     request.account = *account;
-  } else if (environment_token && *environment_token) {
-    temporary = std::make_unique<TemporaryToken>(environment_token);
+  } else if (std::string environment_token = platform::environment("VOT_YANDEX_TOKEN"); !environment_token.empty()) {
+    temporary = std::make_unique<TemporaryToken>(std::move(environment_token));
     gateway = temporary.get();
     request.account = "VOT_YANDEX_TOKEN";
   } else {

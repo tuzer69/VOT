@@ -133,7 +133,7 @@ else()
   target_compile_options(vot_i18n PRIVATE -Wall -Wextra)
 endif()
 
-add_executable(vot-cli src/cli/main.cpp)
+add_executable(vot-cli src/cli/main.cpp src/cli/options.cpp)
 target_link_libraries(vot-cli PRIVATE vot_provider)
 
 if(WIN32)
