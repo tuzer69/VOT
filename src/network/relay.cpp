@@ -1,5 +1,7 @@
 #include "relay.hpp"
 
+#include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <fstream>
 #include <regex>
@@ -37,22 +39,64 @@ void keep_private(socket_t socket) {
 #endif
 }
 
-// Ограничиваем простой внутри recv/send, а не длительность передачи всего файла.
-void limit_idle_time(socket_t client) {
+using Clock = std::chrono::steady_clock;
+constexpr auto idle_limit = std::chrono::seconds(30);
+constexpr auto stop_interval = std::chrono::milliseconds(100);
+
+void set_nonblocking(socket_t client) {
 #ifdef _WIN32
-  const DWORD timeout = 30000;
+  u_long enabled = 1;
+  const int result = ioctlsocket(client, FIONBIO, &enabled);
 #else
-  const timeval timeout{30, 0};
+  const int flags = fcntl(client, F_GETFL);
+  const int result = flags < 0 ? flags : fcntl(client, F_SETFL, flags | O_NONBLOCK);
 #endif
-  const auto* value = reinterpret_cast<const char*>(&timeout);
-  if (setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, value, sizeof timeout) ||
-      setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, value, sizeof timeout))
-    throw Error("не удалось ограничить время ожидания клиента");
+  if (result < 0) throw Error("не удалось включить неблокирующий режим сокета");
 }
 
-void send_all(socket_t socket, const char* data, size_t size) {
+bool would_block() {
+#ifdef _WIN32
+  return WSAGetLastError() == WSAEWOULDBLOCK;
+#else
+  return errno == EAGAIN || errno == EWOULDBLOCK;
+#endif
+}
+
+// Winsock может оставить recv и WSAPoll в ожидании после shutdown из другого потока.
+bool wait_for_socket(socket_t client, short events, Clock::time_point deadline, const CancelToken& stopping) {
+  using namespace std::chrono;
+  while (!stopping.cancelled()) {
+    const auto left = ceil<milliseconds>(deadline - Clock::now());
+    if (left.count() <= 0) break;
+    const auto timeout = int(std::min(left, stop_interval).count());
+    pollfd descriptor{client, events, 0};
+#ifdef _WIN32
+    const int ready = WSAPoll(&descriptor, 1, timeout);
+#else
+    const int ready = poll(&descriptor, 1, timeout);
+#endif
+    if (ready < 0) throw Error("ошибка ожидания клиента");
+    if (ready) return !stopping.cancelled();
+  }
+  return false;
+}
+
+template <class Operation>
+int client_io(socket_t client, short events, const CancelToken& stopping, Operation operation) {
+  const auto deadline = Clock::now() + idle_limit;
+  while (!stopping.cancelled()) {
+    const int count = int(operation());
+    if (count >= 0 || !would_block()) return count;
+    if (!wait_for_socket(client, events, deadline, stopping)) break;
+  }
+  return -1;
+}
+
+void send_all(socket_t client, const char* data, size_t size, const CancelToken& stopping) {
   while (size) {
-    const auto sent = send(socket, data, int(std::min<size_t>(size, 1 << 20)), send_flags);
+    const int sent = client_io(client, POLLOUT, stopping, [&] {
+      return send(client, data, int(std::min<size_t>(size, 1 << 20)), send_flags);
+    });
     if (sent <= 0) throw Error("соединение закрыто");
     data += sent;
     size -= size_t(sent);
@@ -62,26 +106,15 @@ void send_all(socket_t socket, const char* data, size_t size) {
 // У всех ответов есть Content-Length. Даём клиенту дочитать ответ и закрыться первым:
 // на Windows даже shutdown(SD_SEND) сразу после send может оборвать чтение на loopback.
 // Если клиент сам ждёт EOF или продолжает слать данные, срок не продлевается.
-void finish_response(socket_t client) {
-  using namespace std::chrono;
-  const auto deadline = steady_clock::now() + seconds(2);
-  for (;;) {
-    const auto left = ceil<milliseconds>(deadline - steady_clock::now());
-    if (left.count() <= 0) break;
-    pollfd input{client, POLLIN, 0};
-#ifdef _WIN32
-    const int ready = WSAPoll(&input, 1, int(left.count()));
-#else
-    const int ready = poll(&input, 1, int(left.count()));
-#endif
-    if (ready < 0) throw Error("ошибка ожидания клиента");
-    if (!ready) break;
+void finish_response(socket_t client, const CancelToken& stopping) {
+  const auto deadline = Clock::now() + std::chrono::seconds(2);
+  while (wait_for_socket(client, POLLIN, deadline, stopping)) {
     char extra[4096];
     const auto got = recv(client, extra, sizeof extra, 0);
-    if (got < 0) throw Error("соединение закрыто");
+    if (got < 0 && !would_block()) throw Error("соединение закрыто");
     if (!got) break;
   }
-  shutdown(client, stop_writing);
+  if (!stopping.cancelled()) shutdown(client, stop_writing);
 }
 
 // Диапазон байтов по заголовку Range. false — диапазон некорректен.
@@ -134,13 +167,14 @@ FileServer::FileServer() {
       keep_private(client);
       shared->active++;
       std::thread([client, shared] {
-        const int subscription = shared->stopping.subscribe([client] { shutdown(client, stop_both); });
         try {
-          limit_idle_time(client);
+          set_nonblocking(client);
           std::string request;
           char buffer[4096];
           while (request.find("\r\n\r\n") == std::string::npos && request.size() < 16384) {
-            const auto got = recv(client, buffer, sizeof buffer, 0);
+            const int got = client_io(client, POLLIN, shared->stopping, [&] {
+              return recv(client, buffer, sizeof buffer, 0);
+            });
             if (got <= 0) throw Error("нет запроса");
             request.append(buffer, size_t(got));
           }
@@ -157,7 +191,7 @@ FileServer::FileServer() {
           const uint64_t size = file.empty() ? 0 : fs::file_size(file, error);
           if (file.empty() || error || !size) {
             const char reply[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            send_all(client, reply, sizeof reply - 1);
+            send_all(client, reply, sizeof reply - 1, shared->stopping);
           } else {
             static const std::regex range_header("\r\nrange:[ \t]*([^\r\n]*)\r\n", std::regex::icase);
             std::smatch range;
@@ -166,7 +200,7 @@ FileServer::FileServer() {
             if (!byte_range(wanted, size, start, end)) {
               const std::string reply = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */" + std::to_string(size) +
                                         "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-              send_all(client, reply.data(), reply.size());
+              send_all(client, reply.data(), reply.size(), shared->stopping);
             } else {
               std::string head = wanted.empty() ? "HTTP/1.1 200 OK\r\n" : "HTTP/1.1 206 Partial Content\r\n";
               head += "Content-Type: video/mp4\r\nAccept-Ranges: bytes\r\nCache-Control: private, no-store\r\nConnection: close\r\n";
@@ -174,7 +208,7 @@ FileServer::FileServer() {
               if (!wanted.empty())
                 head += "Content-Range: bytes " + std::to_string(start) + "-" + std::to_string(end) + "/" + std::to_string(size) + "\r\n";
               head += "\r\n";
-              send_all(client, head.data(), head.size());
+              send_all(client, head.data(), head.size(), shared->stopping);
               if (line[1].str() == "GET") {
                 std::ifstream in(file, std::ios::binary);
                 in.seekg(std::streamoff(start));
@@ -184,17 +218,17 @@ FileServer::FileServer() {
                   const size_t got = size_t(in.gcount());
                   if (!got) break;
                   shared->served += got;  // до отправки: получатель не увидит данные раньше счётчика
-                  send_all(client, chunk.data(), got);
+                  send_all(client, chunk.data(), got, shared->stopping);
                   left -= got;
                 }
               }
             }
           }
-          if (!shared->stopping.cancelled()) finish_response(client);
+          finish_response(client, shared->stopping);
         } catch (const std::exception&) {
           // Клиент оборвал соединение: это его право.
         }
-        shared->stopping.unsubscribe(subscription);
+        if (shared->stopping.cancelled()) shutdown(client, stop_both);
         VOT_CLOSE(client);
         shared->active--;
       }).detach();
